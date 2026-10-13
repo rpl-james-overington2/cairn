@@ -811,7 +811,7 @@ PARE_TOOLS_ENABLED = _os_proxy.environ.get("CAIRN_PARE_TOOLS", "1").lower() in (
 # stripping, leaving only mcp__* paring).
 PARE_TOOLS_CCH_DENIED = frozenset(
     _t.strip() for _t in _os_proxy.environ.get(
-        "CAIRN_PARE_TOOLS_DENIED", "Edit,Write,NotebookEdit").split(",") if _t.strip())
+        "CAIRN_PARE_TOOLS_DENIED", "Edit,Write,NotebookEdit,WebFetch,Grep,Glob").split(",") if _t.strip())
 
 # === Dashboard override key map ===
 # The config editor must write/read each setting under the EXACT env var that

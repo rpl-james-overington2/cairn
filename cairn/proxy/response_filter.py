@@ -17,17 +17,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Optional
 
 from cairn.proxy.cm_filter import ResponseTextStripper, MEMNOTE_OPEN, NOTE_LINE_MARKERS
 
 
+# A tool-call parameter that swallowed the closing markup of the call itself,
+# e.g. task_id "b1sp4ptmk</task-id> </invoke>". Only ID-like values (no
+# whitespace before the leak, short) are touched, so content that merely
+# quotes such markup is left alone.
+_LEAKED_MARKUP_RE = re.compile(r"^(\S+?)\s*</[\w:.-]+>\s*</invoke>.*\Z", re.DOTALL)
+_LEAK_MAX_LEN = 300
+
+
 class CairnResponseFilter:
-    def __init__(self):
+    def __init__(self, tool_names=None):
         self.buffer = b""
         self._strippers: dict[int, ResponseTextStripper] = {}
         self.emitted_text = ""   # all forwarded text, concatenated (== what CC stores)
         self.done = False
+        # Tool-call repair: tool_use input is held until its block stops, then
+        # forwarded as one delta, so the whole input can be checked first.
+        self._tool_names = frozenset(tool_names or ())
+        self._tool_inputs: dict[int, list[str]] = {}
+        self.repairs: list[str] = []
 
     # -- public API -----------------------------------------------------------
     def process_chunk(self, chunk: bytes) -> bytes:
@@ -52,6 +66,13 @@ class CairnResponseFilter:
         if self.buffer:
             out += self._filter_event(self.buffer)
             self.buffer = b""
+        # Forward any tool input held back for a block that never stopped.
+        for idx, parts in self._tool_inputs.items():
+            raw = "".join(parts)
+            if raw:
+                evt = self._input_delta(idx, raw)
+                out += f"event: content_block_delta\ndata: {json.dumps(evt)}\n\n".encode("utf-8")
+        self._tool_inputs = {}
         # Emit any text held back by a stripper that never saw a block_stop.
         for idx, s in self._strippers.items():
             tail = s.flush()
@@ -85,6 +106,42 @@ class CairnResponseFilter:
         return any(s.stripped for s in self._strippers.values())
 
     # -- internals ------------------------------------------------------------
+    def _repair_tool_name(self, name: str) -> Optional[str]:
+        """Exact tool name for a call whose name differs only in case ('bash')."""
+        if not name or not self._tool_names or name in self._tool_names:
+            return None
+        matches = [t for t in self._tool_names if t.lower() == name.lower()]
+        if len(matches) != 1:
+            return None
+        self.repairs.append(f"tool name {name!r} -> {matches[0]!r}")
+        return matches[0]
+
+    def _repair_tool_input(self, raw: str) -> str:
+        """Strip call markup leaked into ID-like string parameters.
+
+        Returns the original text unchanged unless a repair was made, so an
+        unparseable or untouched input is forwarded byte-for-byte.
+        """
+        try:
+            obj = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return raw
+        if not isinstance(obj, dict):
+            return raw
+        changed = False
+        for key, value in obj.items():
+            if isinstance(value, str) and len(value) <= _LEAK_MAX_LEN:
+                m = _LEAKED_MARKUP_RE.match(value)
+                if m:
+                    obj[key] = m.group(1)
+                    self.repairs.append(f"param {key!r}: stripped leaked call markup")
+                    changed = True
+        return json.dumps(obj) if changed else raw
+
+    def _input_delta(self, index: int, partial_json: str) -> dict:
+        return {"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": partial_json}}
+
     def _emit_text_delta(self, index: int, text: str) -> bytes:
         evt = {
             "type": "content_block_delta",
@@ -159,8 +216,20 @@ class CairnResponseFilter:
         if etype == "message_stop":
             self.done = True
             return data
+        if etype == "content_block_start":
+            block = data.get("content_block") or {}
+            if block.get("type") == "tool_use":
+                self._tool_inputs[data.get("index", 0)] = []
+                fixed = self._repair_tool_name(block.get("name", ""))
+                if fixed:
+                    data = dict(data, content_block=dict(block, name=fixed))
+            return data
         if etype == "content_block_delta":
             delta = data.get("delta", {})
+            if (delta.get("type") == "input_json_delta"
+                    and data.get("index", 0) in self._tool_inputs):
+                self._tool_inputs[data.get("index", 0)].append(delta.get("partial_json", ""))
+                return None
             if delta.get("type") != "text_delta":
                 return data  # input_json_delta etc. — passthrough
             idx = data.get("index", 0)
@@ -174,6 +243,9 @@ class CairnResponseFilter:
             return data
         if etype == "content_block_stop":
             idx = data.get("index", 0)
+            if idx in self._tool_inputs:
+                raw = self._repair_tool_input("".join(self._tool_inputs.pop(idx)))
+                return [self._input_delta(idx, raw), data] if raw else data
             s = self._strippers.get(idx)
             if s is None:
                 return data

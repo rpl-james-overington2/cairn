@@ -148,7 +148,7 @@ def pare_tools(data: dict) -> int:
     return removed
 
 
-def _rewrite_request(body: bytes, session_id: str) -> bytes:
+def _rewrite_request(body: bytes, session_id: str, tool_names: set = None) -> bytes:
     """Apply Cairn request injection. Fail-open: return original body on any error."""
     # On-demand prompt capture. `touch <proxy>/.dump_next` and the NEXT /v1/messages
     # body is written verbatim to <proxy>/captures/<session>.json, then the marker is
@@ -251,6 +251,10 @@ def _rewrite_request(body: bytes, session_id: str) -> bytes:
         # paring request, not just tool requests — markers apply on all of them.
         if pare_stats:
             sidecar.record_pare_savings(session_id, pare_stats)
+        # Names actually offered this request, for response-side tool-call repair.
+        if tool_names is not None:
+            tool_names.update(t["name"] for t in data.get("tools") or []
+                              if isinstance(t, dict) and t.get("name"))
         return json.dumps(data).encode("utf-8")
     except Exception as exc:  # fail-open
         logger.warning("request rewrite failed, passing through: %s", exc)
@@ -291,8 +295,9 @@ def run_proxy(port: int, debug: bool) -> None:
 
             # Cairn request injection (only message-create calls; fail-open).
             is_messages = request.method == "POST" and "/v1/messages" in request.path
+            tool_names: set = set()
             if is_messages:
-                body = _rewrite_request(body, session_id)
+                body = _rewrite_request(body, session_id, tool_names)
 
             try:
                 async with self.session.request(
@@ -314,7 +319,7 @@ def run_proxy(port: int, debug: bool) -> None:
                     await response.prepare(request)
                     usage = UsageTracker()
                     do_filter = is_messages and config.PROXY_REWRITE
-                    filt = CairnResponseFilter() if do_filter else None
+                    filt = CairnResponseFilter(tool_names) if do_filter else None
 
                     async for chunk in up.content.iter_any():
                         usage.process_chunk(chunk)
@@ -346,6 +351,9 @@ def run_proxy(port: int, debug: bool) -> None:
                             rec = filt.finalize_record()
                             if session_id:
                                 sidecar.append_capture(session_id, rec)
+                            for r in filt.repairs:
+                                logger.info("tool-call repair session=%s: %s",
+                                            session_id[:8], r)
                         except Exception as exc:
                             logger.warning("response finalize error: %s", exc)
                     usage.flush()
