@@ -51,10 +51,18 @@ K = 7  # config.L1_MAX_RESULTS at time of writing; fixed so runs stay comparable
 
 # Each configuration is a set of cairn.config overrides plus harness options.
 # Keys starting with "_" are harness options, not config attributes.
+# Rank mode (spec R4): find_similar alone, no reranker, every similarity
+# threshold disabled, so embedders with different cosine scales compare by rank.
+_RANK = {"_mode": "rank", "MIN_INJECTION_SIMILARITY": -1.0, "RELATIVE_FILTER_RATIO": 0.0,
+         "BORDERLINE_SIM_CEILING": -1.0}
+
 CONFIGS: dict[str, dict[str, Any]] = {
     "baseline": {},
     "no-qf": {"MEMORY_QF_RETRIEVAL_ENABLED": False},
     "no-rerank": {"_rerank": False},
+    "rank-incumbent": dict(_RANK),
+    "rank-bge-small": dict(_RANK, _embedder="BAAI/bge-small-en-v1.5"),
+    "rank-arctic-s": dict(_RANK, _embedder="Snowflake/snowflake-arctic-embed-s"),
 }
 
 
@@ -189,6 +197,28 @@ def _silence_side_effects() -> None:
         hr.record_metric = lambda *a, **k: None  # type: ignore[assignment]
 
 
+def _swap_embedder(model: str) -> None:
+    """Route find_similar's query embedding through a candidate model."""
+    from cairn import embeddings as emb
+    from cairn.eval_embedders import QUERY_PREFIX, load
+    st = load(model)
+    prefix = QUERY_PREFIX.get(model, "")
+
+    def _batch(texts, allow_slow=True):
+        return list(st.encode([prefix + x for x in texts], normalize_embeddings=True,
+                              show_progress_bar=False))
+    emb.embed_batch = _batch  # type: ignore[assignment]
+    emb.embed = lambda text, allow_slow=True: _batch([text])[0]  # type: ignore[assignment]
+
+
+def retrieve_rank(conn, q: dict, sessions: dict[int, Optional[str]]) -> list[int]:
+    from cairn import embeddings as emb
+    res = emb.find_similar(conn, q["query"], threshold=-1.0, limit=K * 3,
+                           current_project=q.get("project"), rerank=False)
+    # Same-session exclusion, as hybrid_search applies in production.
+    return [r["id"] for r in res if sessions.get(r["id"]) != q["session_id"]]
+
+
 def retrieve(conn, q: dict, opts: dict) -> list[int]:
     from hooks.retrieval import hybrid_search
     from cairn.config import L1_SIM_THRESHOLD
@@ -213,12 +243,24 @@ def cmd_run(config: str, limit: Optional[int] = None) -> str:
     if not queries:
         sys.exit("no queries; run `build` first")
     from cairn.embeddings import connect_db
-    conn = connect_db(snapshot_path())
+    opts = CONFIGS[config]
+    db = snapshot_path()
+    if opts.get("_embedder"):
+        from cairn.eval_embedders import candidate_db
+        db = candidate_db(opts["_embedder"])
+        if not os.path.exists(db):
+            sys.exit(f"missing {db}; run `python -m cairn.eval_embedders embed --model {opts['_embedder']}`")
+        _swap_embedder(opts["_embedder"])
+    conn = connect_db(db)
     created = dict(conn.execute("SELECT id, created_at FROM memories").fetchall())
+    sessions = dict(conn.execute("SELECT id, session_id FROM memories").fetchall())
     out = []
     with applied_config(config) as opts:
         for i, q in enumerate(queries):
-            ids = retrieve(conn, q, opts)
+            if opts.get("_mode") == "rank":
+                ids = retrieve_rank(conn, q, sessions)
+            else:
+                ids = retrieve(conn, q, opts)
             # Drop memories written after the turn: they did not exist yet.
             ids = [m for m in ids if (created.get(m) or "") <= q["delivered_at"]][:K]
             out.append({"qid": q["qid"], "ids": ids})

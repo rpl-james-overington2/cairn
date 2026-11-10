@@ -106,3 +106,27 @@ def test_judge_cache_is_per_model(tmp_path, monkeypatch):
     assert ev._judge_cache("m1")[("a", 1)]["grade"] == 3
     assert ev._judge_cache("m2")[("a", 1)]["grade"] == 0
     assert ev._judge_cache("m3") == {}
+
+
+def test_rank_configs_disable_thresholds_and_name_known_models():
+    from cairn import eval_embedders as ee
+    for name in ("rank-incumbent", "rank-bge-small", "rank-arctic-s"):
+        c = ev.CONFIGS[name]
+        assert c["_mode"] == "rank"
+        assert c["MIN_INJECTION_SIMILARITY"] < 0 and c["RELATIVE_FILTER_RATIO"] == 0.0
+        if "_embedder" in c:
+            assert c["_embedder"] in ee.QUERY_PREFIX
+
+
+def test_document_text_matches_storage_format():
+    from cairn.eval_embedders import document_text
+    assert document_text("fact", "t", "c", "proj") == "proj fact t c"
+    assert document_text("fact", "t", "c", None) == "fact t c"
+
+
+def test_retrieve_rank_excludes_same_session(monkeypatch):
+    from cairn import embeddings as emb
+    monkeypatch.setattr(emb, "find_similar",
+                        lambda conn, text, **kw: [{"id": 1}, {"id": 2}, {"id": 3}])
+    q = {"query": "x", "project": None, "session_id": "s1"}
+    assert ev.retrieve_rank(None, q, {1: "s1", 2: "s2", 3: None}) == [2, 3]
