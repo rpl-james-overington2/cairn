@@ -584,6 +584,66 @@ def _graph_file_path(conn, file_path, rr):
     return row[0] if row else None
 
 
+_NEIGHBOUR_EDGE_KINDS = ("CALLS", "IMPORTS_FROM")
+
+
+def _is_test_path(path):
+    base = os.path.basename(path)
+    return ("/tests/" in path or "/test/" in path or base.startswith("test_")
+            or base.endswith("_test.py") or base == "conftest.py")
+
+
+def neighbour_files(file_path, repo_root=None, limit=3):
+    """Files joined to file_path by call or import edges, in either direction.
+
+    Ordered by edge count (then path), excluding the file itself, test files and
+    generic basenames (README.md, __init__.py, ...). Returns graph-stored absolute
+    paths. Fails open: [] when there is no graph, the file is unknown to it, or
+    the file changed after the last graph build.
+    """
+    try:
+        from cairn.config import GENERIC_BASENAMES
+    except Exception:
+        GENERIC_BASENAMES = frozenset()
+    try:
+        db_path = _find_graph_db(repo_root or os.path.dirname(os.path.abspath(file_path)))
+    except FileNotFoundError:
+        return []
+    rr = str(db_path.parent.parent)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        conn.execute("PRAGMA busy_timeout=1000")
+        gp = _graph_file_path(conn, file_path, rr)
+        if not gp or os.path.basename(gp) != os.path.basename(file_path):
+            return []
+        row = conn.execute("SELECT MAX(updated_at) FROM nodes WHERE file_path = ?", (gp,)).fetchone()
+        try:
+            if row and row[0] is not None and os.stat(gp).st_mtime > float(row[0]) + 1:
+                return []  # stale: edges may no longer hold
+        except (OSError, TypeError, ValueError):
+            pass
+        kinds = ",".join("?" * len(_NEIGHBOUR_EDGE_KINDS))
+        counts = {}
+        for (tq,) in conn.execute(
+                f"SELECT target_qualified FROM edges WHERE file_path = ? AND kind IN ({kinds}) "
+                "AND target_qualified LIKE '/%'", (gp, *_NEIGHBOUR_EDGE_KINDS)):
+            f = tq.split("::", 1)[0]
+            counts[f] = counts.get(f, 0) + 1
+        for (src_file,) in conn.execute(
+                f"SELECT file_path FROM edges WHERE kind IN ({kinds}) "
+                "AND (target_qualified = ? OR target_qualified LIKE ? || '::%')",
+                (*_NEIGHBOUR_EDGE_KINDS, gp, gp)):
+            counts[src_file] = counts.get(src_file, 0) + 1
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    out = [f for f in counts
+           if f != gp and not _is_test_path(f) and os.path.basename(f) not in GENERIC_BASENAMES]
+    out.sort(key=lambda f: (-counts[f], f))
+    return out[:limit]
+
+
 def file_context_block(file_path, repo_root=None, max_symbols=12, risk_threshold=0.55):
     """Tier 2: structural context for one file's symbols, so the model can reason
     about it without reading it. Per-symbol signature + fan-in/out, plus a risk-tail

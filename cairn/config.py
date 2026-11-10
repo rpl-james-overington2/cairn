@@ -267,6 +267,14 @@ GRAPH_FILE_CONTEXT_MAX_SYMBOLS = 12    # Cap symbols listed per file (token disc
 GRAPH_RISK_TAIL_THRESHOLD = 0.55       # risk_score above which a symbol is flagged high-risk
 GRAPH_SYMBOL_CONTEXT_ENABLED = True    # Serve impact+callers for a resolved symbol on grep/edit-intent — serves DATA, not a reminder menu (the tier that failed)
 GRAPH_SYMBOL_CONTEXT_MAX_CALLERS = 8   # Cap caller lines served per symbol (token discipline)
+# Corrections recorded against a touched file's callers, callees and imports
+# (spec R3). Off by default; while on, per-file and neighbour deliveries are both
+# logged to memory_deliveries so their engagement can be compared.
+import os as _os_gn
+GRAPH_NEIGHBOUR_MEMORIES_ENABLED = _os_gn.environ.get("CAIRN_GRAPH_NEIGHBOUR_MEMORIES", "0") == "1"
+del _os_gn
+GRAPH_NEIGHBOUR_MAX_FILES = 3      # Neighbour files consulted per touched file
+GRAPH_NEIGHBOUR_MAX_MEMORIES = 2   # Neighbour corrections served per touched file
 
 # Tool-use directive: a short imperative appended to the user's next prompt when
 # a session keeps navigating code by reading instead of asking the graph. Fires

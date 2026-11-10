@@ -301,6 +301,7 @@ def find_memories_for_file(
             "type": mem_type,
             "topic": topic,
             "content": content,
+            "project": mem_project,
             "confidence": confidence or 0.7,
             "_quality": quality,
             "_updated_at": updated_at or "",
@@ -376,6 +377,97 @@ def extract_bash_file_paths(command: str, max_files: int = 3) -> list[str]:
     return out
 
 
+def find_corrections_for_files(paths: list[str], project: Optional[str],
+                               current_session_id: Optional[str] = None) -> dict[str, list[dict[str, Any]]]:
+    """Corrections whose associated_files names one of `paths` exactly, from one
+    scan. Same project only. Returns {path: [memory, ...]} newest first."""
+    if not paths or not project:
+        return {}
+    variants: dict[str, str] = {}
+    for p in paths:
+        for v in (p, os.path.realpath(p), os.path.abspath(p)):
+            variants[v] = p
+    likes = " OR ".join(["associated_files LIKE '%' || ? || '%'"] * len(paths))
+    conn = get_conn()
+    try:
+        rows = conn.execute(f"""
+            SELECT id, topic, content, associated_files, session_id, updated_at
+            FROM memories
+            WHERE +type = 'correction' AND project = ?  -- unary + steers the planner to idx_memories_project (fewer rows than corrections)
+              AND associated_files IS NOT NULL
+              AND archived_reason IS NULL AND deleted_at IS NULL
+              AND ({likes})
+        """, (project, *[os.path.basename(p) for p in paths])).fetchall()
+    except sqlite3.Error as e:
+        log(f"Neighbour correction query error: {e}")
+        return {}
+    finally:
+        conn.close()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for mid, topic, content, files_json, mem_session, updated_at in rows:
+        if current_session_id and mem_session == current_session_id:
+            continue
+        try:
+            files = json.loads(files_json)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        hit = next((variants[f] for f in files if f in variants), None)
+        if hit:
+            out.setdefault(hit, []).append({"id": mid, "type": "correction", "topic": topic,
+                                            "content": content, "_updated_at": updated_at or ""})
+    for v in out.values():
+        v.sort(key=lambda m: m["_updated_at"], reverse=True)
+    return out
+
+
+def _log_file_deliveries(items: list[dict[str, Any]], session_id: str, file_path: str,
+                         layer: str, project: Optional[str]) -> None:
+    """Log file-triggered deliveries so Stop-time engagement scores them. Fail-soft."""
+    if not items or not session_id or os.environ.get("CAIRN_MODE", "").lower() == "read-only":
+        return
+    try:
+        from cairn.relevance import log_memory_deliveries
+        log_memory_deliveries(items, session_id=session_id, context_text=f"[file] {file_path}",
+                              layer=layer, project=project)
+    except Exception as e:
+        log(f"file delivery logging failed: {type(e).__name__}: {e}")
+
+
+def neighbour_sections(file_path: str, session_id: str, served: set, project: Optional[str],
+                       dampened: set) -> tuple[list[str], list[int]]:
+    """Corrections recorded against files that call, or are called by, file_path."""
+    from cairn.config import GRAPH_NEIGHBOUR_MAX_FILES, GRAPH_NEIGHBOUR_MAX_MEMORIES
+    try:
+        from cairn.graph import neighbour_files
+        neighbours = neighbour_files(file_path, limit=GRAPH_NEIGHBOUR_MAX_FILES)
+    except Exception as e:
+        log(f"neighbour_files failed open: {type(e).__name__}: {e}")
+        return [], []
+    if not neighbours:
+        return [], []
+    by_file = find_corrections_for_files(neighbours, project, current_session_id=session_id)
+    picked: list[tuple[str, dict[str, Any]]] = []
+    for nf in neighbours:  # neighbour order = edge count
+        # Newest non-dampened correction per neighbour; if it was already served,
+        # the neighbour contributes nothing (no backfill, as for direct files).
+        top = next((m for m in by_file.get(nf, []) if m["id"] not in dampened), None)
+        if top is None or top["id"] in served or any(top["id"] == x["id"] for _, x in picked):
+            continue
+        picked.append((nf, top))
+        if len(picked) >= GRAPH_NEIGHBOUR_MAX_MEMORIES:
+            break
+    if not picked:
+        return [], []
+    basename = os.path.basename(file_path)
+    lines = [f"- ({os.path.basename(nf)}) [{m['topic']}] {m['content']}" for nf, m in picked]
+    ids = [m["id"] for _, m in picked]
+    served.update(ids)
+    _log_file_deliveries([m for _, m in picked], session_id, file_path, "file-neighbour", project)
+    record_metric(session_id, "neighbour_gotcha_injected", basename, len(ids))
+    return ([f"CAIRN GOTCHA from files linked to {basename} by calls or imports:\n"
+             + "\n".join(lines) + f"\nSources: {', '.join(str(i) for i in ids)}"], ids)
+
+
 def sections_for_file(file_path: str, session_id: str, seen: set, graph_cfg,
                       served: set, project: Optional[str] = None,
                       dampened: Optional[set] = None) -> tuple[list[str], list[int]]:
@@ -434,6 +526,21 @@ def sections_for_file(file_path: str, session_id: str, seen: set, graph_cfg,
             new_ids.extend(ids)
             log(f"File context injection: {len(top)} memories for {basename}")
             record_metric(session_id, "file_context_injected", basename, len(top))
+
+    # Path 2b: corrections attached to graph neighbours (callers/callees/imports).
+    # Off by default; while on, direct-file deliveries are logged too so the two
+    # layers' engagement can be compared.
+    try:
+        from cairn.config import GRAPH_NEIGHBOUR_MEMORIES_ENABLED
+    except Exception:
+        GRAPH_NEIGHBOUR_MEMORIES_ENABLED = False
+    if GRAPH_NEIGHBOUR_MEMORIES_ENABLED:
+        direct = [m for m in (corrections or []) + (top if context_memories else [])
+                  if m["id"] in new_ids]
+        _log_file_deliveries(direct, session_id, file_path, "per-file", project)
+        n_sections, n_ids = neighbour_sections(file_path, session_id, served, project, dampened)
+        sections.extend(n_sections)
+        new_ids.extend(n_ids)
 
     # Path 3: code-graph structural context — deterministic, no LLM. Once-per-file
     # via the shared seen cache. Fails open.
