@@ -26,8 +26,9 @@ Two label sets score the results:
 - Judge grades from Opus, for every candidate either configuration returned
   on the 100 turns with the most deliveries. On 200 pairs that also carry an
   agent grade, the judge agreed with the agent on 87.9% of clear items (agent
-  grade 0 or 3) and ordered 78.5% of pairs whose agent grades differ by two or
-  more. Sonnet reached 77.6% on clear items and was not used.
+  grade 0 or 3), against a gate of 80%. Sonnet reached 77.6% and was not used.
+  The sample holds six same-turn pairs whose agent grades differ by two or
+  more, which is too few to measure ordering: Opus ordered five and tied one.
 
 Intervals are 95% paired bootstrap intervals over queries.
 
@@ -46,6 +47,12 @@ On the 192 queries whose relevant memories carry question vectors (38 of them
 judged), the differences are of the same size with wider intervals: grade-3
 recall +0.006 (-0.036 to +0.048), judged precision +0.002 (-0.032 to +0.041).
 
+## Coverage
+
+Of 28,817 live memories, 6,677 have question-form keywords and 847 of those
+have no question vectors. `cairn/memory_qf_backfill.py` embeds them. The
+supplement cannot act on those 847, so the measured effect is for 87% coverage.
+
 ## Conclusion
 
 The supplement has no measurable effect on retrieval quality at this sample
@@ -59,6 +66,9 @@ judged turns.
 
 ## Limits
 
+- The judge gives absolute grades and sees the current prompt only, while the
+  agent graded with the recent context in view. `--context` on the `agreement`
+  and `judge` commands shows the judge the context window.
 - Agent grade-3 recall is 0.24 even for the baseline. The replay uses Layer 1
   parameters (threshold 0.30, up to seven results) and today's corpus, while
   most graded deliveries came from Layer 1.5 (threshold 0.55, up to three

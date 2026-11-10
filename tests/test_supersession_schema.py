@@ -130,3 +130,32 @@ def test_archive_policy_executed_flag(monkeypatch):
     assert consolidate.archive_policy_skip("superseded", "reference") == "type_excluded"
     monkeypatch.setattr(config, "CONTRADICTION_ARCHIVE_EXECUTED", True)
     assert consolidate.archive_policy_skip("executed", "fact") is None
+
+
+def test_ensure_schema_restores_column_missing_at_current_version(db):
+    """A column added to the migration lists without a version row is still caught."""
+    conn = sqlite3.connect(db)
+    conn.execute("DROP INDEX idx_memories_superseded_by")
+    conn.execute("ALTER TABLE memories DROP COLUMN superseded_by")
+    conn.commit()
+    conn.close()
+    assert init_db.schema_version_of(db) == init_db.SCHEMA_VERSION_EXPECTED
+    assert init_db.missing_memory_columns(db) == ["superseded_by"]
+
+    init_db.ensure_schema(db)
+    assert init_db.missing_memory_columns(db) == []
+    assert "superseded_by" in _cols(db)
+
+
+def test_stored_verdict_reason_has_one_prefix(db, monkeypatch):
+    conn = sqlite3.connect(db)
+    old, new = _add(conn, "o"), _add(conn, "n")
+    _verdict(conn, old, new, "superseded")
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(consolidate, "DB_PATH", db)
+    assert consolidate.apply_stored_supersessions(execute=True)["archived"] == 1
+    conn = sqlite3.connect(db)
+    reason = conn.execute("SELECT archived_reason FROM memories WHERE id = ?", (old,)).fetchone()[0]
+    conn.close()
+    assert reason == f"superseded: because {consolidate.STORED_APPLY_MARKER} (by #{new})"

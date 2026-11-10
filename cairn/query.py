@@ -1770,6 +1770,10 @@ def check():
                 ok(f"Schema version {_sv} (code expects {SCHEMA_VERSION_EXPECTED})")
             else:
                 fail(f"Schema version {_sv} behind code ({SCHEMA_VERSION_EXPECTED}) — run init_db.py or restart the daemon")
+            from cairn.init_db import missing_memory_columns
+            _mc = missing_memory_columns(DB_PATH)
+            if _mc:
+                fail(f"memories table lacks column(s) {', '.join(_mc)} — run init_db.py or restart the daemon")
             if not missing_indexes:
                 ok("All required indexes present")
             else:

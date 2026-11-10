@@ -37,6 +37,19 @@ SCHEMA_VERSION_EXPECTED = 17
 EPHEMERAL_TABLES = ("metrics", "hook_state", "pair_assessments",
                     "pending_writes", "calibration_deliveries", "memory_deliveries")
 
+# Columns added to `memories` after its CREATE TABLE. init() adds any that are
+# absent, and missing_memory_columns() checks the same lists, so a column added
+# here without a schema_version row is still detected by ensure_schema().
+MEMORY_MIGRATION_COLUMNS = [("embedding", "BLOB"), ("session_id", "TEXT"), ("project", "TEXT"), ("confidence", "REAL DEFAULT 0.7"), ("source_start", "INTEGER"), ("source_end", "INTEGER"), ("archived_reason", "TEXT"), ("anchor_line", "INTEGER"), ("depth", "INTEGER"), ("associated_files", "TEXT"), ("keywords", "TEXT"), ("facts", "TEXT"), ("origin_id", "TEXT"), ("user_id", "TEXT"), ("updated_by", "TEXT"), ("team_id", "TEXT"), ("source_ref", "TEXT"), ("deleted_at", "TIMESTAMP"), ("synced_at", "TIMESTAMP"), ("push_suppressed", "INTEGER DEFAULT 0"), ("superseded_by", "INTEGER")]
+MEMORY_SYNC_COLUMNS = [
+    ("created_by_node", "TEXT"),
+    ("updated_by_node", "TEXT"),
+    ("lamport", "INTEGER DEFAULT 0"),
+    ("visibility", "TEXT DEFAULT 'team'"),
+    ("embedding_model_version", "TEXT"),
+]
+
+
 def init(path=None):
     db_path = path or DB_PATH
     conn = sqlite3.connect(db_path)
@@ -55,7 +68,7 @@ def init(path=None):
         )
     """)
     # Migration: add columns to existing DB
-    for col, coltype in [("embedding", "BLOB"), ("session_id", "TEXT"), ("project", "TEXT"), ("confidence", "REAL DEFAULT 0.7"), ("source_start", "INTEGER"), ("source_end", "INTEGER"), ("archived_reason", "TEXT"), ("anchor_line", "INTEGER"), ("depth", "INTEGER"), ("associated_files", "TEXT"), ("keywords", "TEXT"), ("facts", "TEXT"), ("origin_id", "TEXT"), ("user_id", "TEXT"), ("updated_by", "TEXT"), ("team_id", "TEXT"), ("source_ref", "TEXT"), ("deleted_at", "TIMESTAMP"), ("synced_at", "TIMESTAMP"), ("push_suppressed", "INTEGER DEFAULT 0"), ("superseded_by", "INTEGER")]:
+    for col, coltype in MEMORY_MIGRATION_COLUMNS:
         try:
             conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {coltype}")
         except sqlite3.OperationalError:
@@ -215,13 +228,7 @@ def init(path=None):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pair_mode ON pair_assessments(mode)")
     # === Schema v4: multi-node sync ===
     # New columns on memories — sync provenance and ordering
-    for col, coltype in [
-        ("created_by_node", "TEXT"),
-        ("updated_by_node", "TEXT"),
-        ("lamport", "INTEGER DEFAULT 0"),
-        ("visibility", "TEXT DEFAULT 'team'"),
-        ("embedding_model_version", "TEXT"),
-    ]:
+    for col, coltype in MEMORY_SYNC_COLUMNS:
         try:
             conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {coltype}")
         except sqlite3.OperationalError:
@@ -687,14 +694,31 @@ def schema_version_of(path=None):
         conn.close()
 
 
+def missing_memory_columns(path=None):
+    """Columns init() would add to `memories` that the database lacks."""
+    db_path = path or DB_PATH
+    if not os.path.exists(db_path):
+        return []
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+    return [c for c, _ in MEMORY_MIGRATION_COLUMNS + MEMORY_SYNC_COLUMNS if c not in have]
+
+
 def ensure_schema(path=None):
     """Migrate the durable DB when it is behind SCHEMA_VERSION_EXPECTED.
 
-    Returns (version_before, version_after). Safe to call on every daemon start
-    and before batch jobs: a current database costs one read-only query.
+    Also migrates when a `memories` column is absent at a current version, the
+    case a version comparison alone cannot see. Returns (version_before,
+    version_after). Safe to call on every daemon start and before batch jobs: a
+    current database costs two read-only queries.
     """
     before = schema_version_of(path)
-    if before >= SCHEMA_VERSION_EXPECTED:
+    if before >= SCHEMA_VERSION_EXPECTED and not missing_memory_columns(path):
         return before, before
     init(path)
     return before, schema_version_of(path)

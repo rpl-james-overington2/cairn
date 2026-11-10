@@ -18,6 +18,7 @@ training_data/retrieval_eval/ (gitignored, per machine).
   python -m cairn.eval_retrieval build               # graded turns -> queries.jsonl
   python -m cairn.eval_retrieval run --config baseline
   python -m cairn.eval_retrieval agreement --n 200   # judge vs agent check
+  python -m cairn.eval_retrieval agreement --n 200 --context   # judge sees the context window
   python -m cairn.eval_retrieval judge --configs baseline,no-qf
   python -m cairn.eval_retrieval report --configs baseline,no-qf
 """
@@ -288,10 +289,27 @@ def _append_cache(rows: list[dict]) -> None:
             f.write(json.dumps(r, sort_keys=True) + "\n")
 
 
+CONTEXT_SUFFIX = "+ctx"
+CONTEXT_CAP = 3000
+
+
+def judge_variant(model: str, context: bool) -> str:
+    """Cache and report key for a judge. Verdicts made with the context window
+    are a separate stratum from verdicts made on the current prompt alone."""
+    return model + CONTEXT_SUFFIX if context else model
+
+
+def judge_query(q: dict, context: bool) -> str:
+    """What the judge is shown as the query: the current prompt, or the recent
+    context window the reranker and the session agent saw."""
+    return (q.get("context_text") or q["query"])[:CONTEXT_CAP] if context else q["query"]
+
+
 def _judge_items(items: list[dict], model: str, purpose: str, batch_size: int,
-                 max_calls: Optional[int]) -> int:
+                 max_calls: Optional[int], variant: Optional[str] = None) -> int:
     """Judge items in batches, appending verdicts to the cache. Returns calls made."""
     from cairn.label_relevance import judge_batch
+    variant = variant or model
     calls = 0
     failures = 0
     for i in range(0, len(items), batch_size):
@@ -314,7 +332,7 @@ def _judge_items(items: list[dict], model: str, purpose: str, batch_size: int,
             g = grades.get(j + 1)
             if g is not None:
                 rows.append({"qhash": it["qhash"], "memory_id": it["memory_id"], "grade": g,
-                             "model": model, "purpose": purpose})
+                             "model": variant, "purpose": purpose})
         _append_cache(rows)
         print(f"  batch {calls}: {len(rows)}/{len(batch)} graded", flush=True)
     return calls
@@ -333,74 +351,92 @@ def _memtexts(ids: Iterable[int]) -> dict[int, str]:
     return out
 
 
-def cmd_agreement(n: int, model: str, batch_size: int, max_calls: Optional[int]) -> None:
+def cmd_agreement(n: int, model: str, batch_size: int, max_calls: Optional[int],
+                  context: bool = False) -> None:
+    variant = judge_variant(model, context)
     queries = _read_jsonl(_p("queries.jsonl"))
     pairs = [(q, int(m), g) for q in queries for m, g in q["agent_grades"].items()]
     rng = random.Random(SPLIT_SEED)
     rng.shuffle(pairs)
     pairs = pairs[:n]
     pairs.sort(key=lambda p: p[0]["qid"])  # a turn's items sit together
-    cache = _judge_cache(model)
+    cache = _judge_cache(variant)
     texts = _memtexts(m for _, m, _ in pairs)
-    todo = [{"qhash": q["qhash"], "memory_id": m, "query": q["query"], "mem": texts[m]}
+    todo = [{"qhash": q["qhash"], "memory_id": m, "query": judge_query(q, context), "mem": texts[m]}
             for q, m, _ in pairs if (q["qhash"], m) not in cache and m in texts]
     print(f"agreement sample {len(pairs)}, to judge {len(todo)}")
     if todo:
-        _judge_items(todo, model, "agreement", batch_size, max_calls)
-    res = report_agreement(pairs, _judge_cache(model))
-    res["model"] = model
-    _write_jsonl(_p(f"agreement-{model}.jsonl"), [res])
+        _judge_items(todo, model, "agreement", batch_size, max_calls, variant)
+    res = report_agreement(pairs, _judge_cache(variant))
+    res["model"] = variant
+    _write_jsonl(_p(f"agreement-{variant}.jsonl"), [res])
 
 
 def report_agreement(pairs: list[tuple[dict, int, int]], cache: dict) -> dict:
-    both = [(a, cache[(q["qhash"], m)]["grade"]) for q, m, a in pairs if (q["qhash"], m) in cache]
-    clear = [(a, j) for a, j in both if a in (0, 3)]
+    """Judge against agent grades on the items both have graded.
+
+    The validity gate is `clear_agreement`: of the items the agent graded 0 or
+    3, the share the judge puts on the same side of the relevant line (grade 2
+    or above). Ordering is reported beside it for pairs of items from the SAME
+    turn whose agent grades differ by two or more. Grades given for different
+    turns are not comparable, so cross-turn pairs are not counted.
+    """
+    both = [(q["qid"], a, cache[(q["qhash"], m)]["grade"]) for q, m, a in pairs
+            if (q["qhash"], m) in cache]
+    clear = [(a, j) for _, a, j in both if a in (0, 3)]
     clear_ok = sum((j >= 2) == (a == 3) for a, j in clear)
-    # Ordering agreement over item pairs whose agent grades differ by 2 or more.
+    by_turn: dict[str, list[tuple[int, int]]] = {}
+    for qid, a, j in both:
+        by_turn.setdefault(qid, []).append((a, j))
     ordered = tie = disagree = 0
-    for x in range(len(both)):
-        for y in range(x + 1, len(both)):
-            (a1, j1), (a2, j2) = both[x], both[y]
-            if abs(a1 - a2) < 2:
-                continue
-            if j1 == j2:
-                tie += 1
-            elif (j1 > j2) == (a1 > a2):
-                ordered += 1
-            else:
-                disagree += 1
-    exact = sum(a == j for a, j in both)
+    for items in by_turn.values():
+        for x in range(len(items)):
+            for y in range(x + 1, len(items)):
+                (a1, j1), (a2, j2) = items[x], items[y]
+                if abs(a1 - a2) < 2:
+                    continue
+                if j1 == j2:
+                    tie += 1
+                elif (j1 > j2) == (a1 > a2):
+                    ordered += 1
+                else:
+                    disagree += 1
+    exact = sum(a == j for _, a, j in both)
+    n_pairs = ordered + tie + disagree
     res = {
         "judged": len(both),
         "exact": exact / len(both) if both else None,
         "clear_items": len(clear),
         "clear_agreement": clear_ok / len(clear) if clear else None,
-        "gap2_pairs": ordered + tie + disagree,
-        "gap2_ordered": ordered / (ordered + tie + disagree) if ordered + tie + disagree else None,
+        "gap2_pairs": n_pairs,
+        "gap2_ordered": ordered / n_pairs if n_pairs else None,
         "gap2_ties": tie,
+        "gap2_reversed": disagree,
     }
     res["judge_stratum_valid"] = bool(res["clear_agreement"] is not None and res["clear_agreement"] >= 0.80)
     print(json.dumps(res, indent=2))
     return res
 
 
-def cmd_judge(configs: list[str], model: str, batch_size: int, max_calls: Optional[int]) -> None:
+def cmd_judge(configs: list[str], model: str, batch_size: int, max_calls: Optional[int],
+              context: bool = False) -> None:
+    variant = judge_variant(model, context)
     queries = {q["qid"]: q for q in _read_jsonl(_p("queries.jsonl"))}
     pooled: dict[str, set[int]] = {}
     for c in configs:
         for r in _read_jsonl(_p("runs", f"{c}.jsonl")):
             if queries.get(r["qid"], {}).get("judge"):
                 pooled.setdefault(r["qid"], set()).update(r["ids"])
-    cache = _judge_cache(model)
+    cache = _judge_cache(variant)
     want = [(queries[qid], m) for qid in sorted(pooled) for m in sorted(pooled[qid])
             if (queries[qid]["qhash"], m) not in cache]
     texts = _memtexts(m for _, m in want)
-    todo = [{"qhash": q["qhash"], "memory_id": m, "query": q["query"], "mem": texts[m]}
+    todo = [{"qhash": q["qhash"], "memory_id": m, "query": judge_query(q, context), "mem": texts[m]}
             for q, m in want if m in texts]
     print(f"pooled candidates on {len(pooled)} judge turns: {sum(map(len, pooled.values()))}, "
           f"to judge {len(todo)}")
     if todo:
-        _judge_items(todo, model, "pooled", batch_size, max_calls)
+        _judge_items(todo, model, "pooled", batch_size, max_calls, variant)
 
 
 # ---------------------------------------------------------------- report
@@ -486,12 +522,15 @@ def main(argv: Optional[list[str]] = None) -> None:
         j.add_argument("--model", default="sonnet")
         j.add_argument("--batch-size", type=int, default=20)
         j.add_argument("--max-calls", type=int)
+        j.add_argument("--context", action="store_true",
+                       help="show the judge the recent context window, not only the current prompt")
         if name == "agreement":
             j.add_argument("--n", type=int, default=200)
         else:
             j.add_argument("--configs", required=True)
     rp = sub.add_parser("report"); rp.add_argument("--configs", required=True); rp.add_argument("--subset")
-    rp.add_argument("--model", default="sonnet", help="judge model whose verdicts to report")
+    rp.add_argument("--model", default="sonnet",
+                    help="judge whose verdicts to report; append +ctx for the context-window judge")
     a = ap.parse_args(argv)
     if a.cmd == "snapshot":
         cmd_snapshot(a.force)
@@ -500,9 +539,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     elif a.cmd == "run":
         cmd_run(a.config, a.limit)
     elif a.cmd == "agreement":
-        cmd_agreement(a.n, a.model, a.batch_size, a.max_calls)
+        cmd_agreement(a.n, a.model, a.batch_size, a.max_calls, a.context)
     elif a.cmd == "judge":
-        cmd_judge(a.configs.split(","), a.model, a.batch_size, a.max_calls)
+        cmd_judge(a.configs.split(","), a.model, a.batch_size, a.max_calls, a.context)
     elif a.cmd == "report":
         cmd_report(a.configs.split(","), a.model, a.subset)
 

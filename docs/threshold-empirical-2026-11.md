@@ -104,7 +104,9 @@ Re-test `snowflake-arctic-embed-s` against the incumbent with:
   the run;
 - about 300 judged turns, which would narrow the precision interval to roughly
   plus or minus 3 points;
-- the judge given the context window, not only the current prompt.
+- the judge given the context window, not only the current prompt
+  (`--context` on the `agreement` and `judge` commands, which must pass its
+  own agreement gate first).
 
 The second candidate adds judging cost without a reason to expect a different
 result, so the re-test needs only one.

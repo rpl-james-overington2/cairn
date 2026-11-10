@@ -63,7 +63,9 @@ re-running `install.sh`.
    expects as a constant in `cairn/init_db.py`. On daemon start, compare it with
    `MAX(version)` in `schema_version` and run `init_db.init` when the database
    is behind. The column loop at `init_db.py:50` has no version row, so give it
-   one.
+   one. Also run `init_db.init` when a `memories` column in the migration lists
+   (`MEMORY_MIGRATION_COLUMNS`, `MEMORY_SYNC_COLUMNS`) is absent, because a
+   column added without a version row passes the version comparison.
 3. Add the same comparison to `query.py --check` as a failing check, not a
    warning.
 4. Apply the stored verdicts. `_record_assessments` (`consolidate.py:419`)
@@ -89,7 +91,10 @@ re-running `install.sh`.
 
 ### Write-path gate
 
-The migration adds a nullable column and an index, and changes no rows.
+The migration adds a nullable column and an index. `init_db.init` also runs
+its earlier steps, and the multi-node sync step fills the sync provenance
+columns, `embedding_model_version` among them, on rows that lack a value. It
+changes no memory content.
 Supersession archives rows. Each archive carries `archived_reason` beginning
 `superseded:` and the superseding id, and the stored-verdict path adds a fixed
 marker, so each set is selectable and reversible by clearing `archived_reason`
@@ -137,12 +142,22 @@ Agent grades and judge grades stay separate:
 - Judge grades are tagged with their source and reported as a second stratum.
   They are never merged into the agent-graded set or written to
   `memory_deliveries`.
-- Before any judge grade is used, judge 200 pairs that already carry an agent
-  grade and report agreement on clear pairs (grade gap of 2 or more). If
-  agreement on clear pairs is below 80%, report agent-graded results only and
-  list the judge stratum as unvalidated.
-- The judge is asked a relative question (which of these candidates fits the
-  turn better), matching the `fit` labels, not an absolute grade.
+- Before any judge grade is used, judge 200 query and memory pairs that
+  already carry an agent grade. The gate is agreement on clear items: of the
+  items the agent graded 0 or 3, the share the judge places on the same side
+  of grade 2. If that is below 80%, report agent-graded results only and list
+  the judge stratum as unvalidated.
+- Ordering agreement is reported beside the gate and does not decide it. It
+  counts pairs of items from the same turn whose agent grades differ by two or
+  more. Grades given for different turns are not comparable, and a random
+  sample of 200 holds too few same-turn pairs to gate on.
+- The judge gives an absolute grade from 0 to 3 through
+  `label_relevance.judge_batch`, the judge the reranker labels already use. A
+  relative question matching the `fit` labels needs a second judge prompt and
+  is not built.
+- The judge sees the current prompt by default. `--context` shows it the recent
+  context window instead, and those verdicts form their own stratum
+  (`<model>+ctx`) with their own agreement check.
 - Judge whole turns. Select about 100 turns with six or more deliveries and
   label every candidate in each, instead of sampling pairs across many turns.
 
@@ -313,7 +328,7 @@ State as of 11 November 2026.
 | Item | Outcome | Evidence |
 |---|---|---|
 | R0 | Done. Live database at schema 17; 708 stranded `superseded` verdicts applied; `executed` verdicts held back by the archive policy | `cairn/consolidate.py --apply-stored-supersessions`, `tests/test_supersession_schema.py` |
-| R1 | Done. Baseline runs are identical across repeats. Opus passes the judge gate (87.9% on clear items); Sonnet does not (77.6%) | `cairn/eval_retrieval.py` |
+| R1 | Done. Baseline runs are identical across repeats. Opus passes the judge gate (87.9% on clear items); Sonnet does not (77.6%). The judge grades absolutely and on the current prompt | `cairn/eval_retrieval.py` |
 | R2 | Done. No measurable effect of the per-question supplement; flag stays on | `docs/eval-question-supplement-2026-11.md` |
 | R3 | Built, flag off. Added hook time p50 6 ms, p95 14 ms. The engagement comparison needs 200 `file-neighbour` deliveries with `CAIRN_GRAPH_NEIGHBOUR_MEMORIES=1` | `tests/test_graph_neighbour_memories.py` |
 | R4 | No-go for migration. Re-test `snowflake-arctic-embed-s` with a fixed primary metric and about 300 judged turns | `docs/threshold-empirical-2026-11.md` |

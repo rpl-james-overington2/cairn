@@ -130,3 +130,29 @@ def test_retrieve_rank_excludes_same_session(monkeypatch):
                         lambda conn, text, **kw: [{"id": 1}, {"id": 2}, {"id": 3}])
     q = {"query": "x", "project": None, "session_id": "s1"}
     assert ev.retrieve_rank(None, q, {1: "s1", 2: "s2", 3: None}) == [2, 3]
+
+
+def test_agreement_orders_pairs_within_a_turn_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "EVAL_DIR", str(tmp_path))
+    a, b = _q("s:1", {}), _q("s:2", {})
+    # Turn a: agent 3 v 0, judge agrees. Turn b: agent 3 v 0, judge ties.
+    pairs = [(a, 1, 3), (a, 2, 0), (b, 3, 3), (b, 4, 0)]
+    cache = {(a["qhash"], 1): {"grade": 3}, (a["qhash"], 2): {"grade": 1},
+             (b["qhash"], 3): {"grade": 2}, (b["qhash"], 4): {"grade": 2}}
+    res = ev.report_agreement(pairs, cache)
+    # Four cross-turn combinations exist; only the two same-turn pairs count.
+    assert res["gap2_pairs"] == 2
+    assert res["gap2_ordered"] == 0.5 and res["gap2_ties"] == 1 and res["gap2_reversed"] == 0
+
+
+def test_context_judge_is_a_separate_stratum(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "EVAL_DIR", str(tmp_path))
+    assert ev.judge_variant("opus", False) == "opus"
+    assert ev.judge_variant("opus", True) == "opus+ctx"
+    q = {"query": "current prompt", "context_text": "[user] current prompt\n[prev user] earlier"}
+    assert ev.judge_query(q, False) == "current prompt"
+    assert ev.judge_query(q, True).endswith("earlier")
+    assert ev.judge_query({"query": "only"}, True) == "only"
+    ev._append_cache([{"qhash": "a", "memory_id": 1, "grade": 3, "model": "opus+ctx"}])
+    assert ev._judge_cache("opus") == {}
+    assert ev._judge_cache("opus+ctx")[("a", 1)]["grade"] == 3

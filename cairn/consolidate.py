@@ -820,7 +820,8 @@ def find_stored_supersessions(conn: sqlite3.Connection) -> tuple[list[dict], dic
             "older": {"id": a_id},
             "newer": {"id": b_id},
             "verdict": verdict,
-            "reason": f"{verdict}: {reason or ''} {STORED_APPLY_MARKER}".strip(),
+            # execute_supersession adds the "superseded:" prefix.
+            "reason": f"{reason or ''} {STORED_APPLY_MARKER}".strip(),
             "assessed_at": assessed_at,
         }
     return list(chosen.values()), skips
