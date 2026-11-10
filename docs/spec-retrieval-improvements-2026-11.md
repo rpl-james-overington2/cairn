@@ -306,6 +306,18 @@ cosine threshold. The thresholds are `L1_SIM_THRESHOLD` 0.30,
 - `cairn.db` is byte-identical in schema before and after (compare
   `sqlite_master`).
 
+## Results
+
+State as of 11 November 2026.
+
+| Item | Outcome | Evidence |
+|---|---|---|
+| R0 | Done. Live database at schema 17; 708 stranded `superseded` verdicts applied; `executed` verdicts held back by the archive policy | `cairn/consolidate.py --apply-stored-supersessions`, `tests/test_supersession_schema.py` |
+| R1 | Done. Baseline runs are identical across repeats. Opus passes the judge gate (87.9% on clear items); Sonnet does not (77.6%) | `cairn/eval_retrieval.py` |
+| R2 | Done. No measurable effect of the per-question supplement; flag stays on | `docs/eval-question-supplement-2026-11.md` |
+| R3 | Built, flag off. Added hook time p50 6 ms, p95 14 ms. The engagement comparison needs 200 `file-neighbour` deliveries with `CAIRN_GRAPH_NEIGHBOUR_MEMORIES=1` | `tests/test_graph_neighbour_memories.py` |
+| R4 | No-go for migration. Re-test `snowflake-arctic-embed-s` with a fixed primary metric and about 300 judged turns | `docs/threshold-empirical-2026-11.md` |
+
 ## Considered and not specified
 
 | Proposal | Reason |
