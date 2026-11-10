@@ -233,8 +233,10 @@ def cmd_run(config: str, limit: Optional[int] = None) -> str:
 
 # ---------------------------------------------------------------- judge
 
-def _judge_cache() -> dict[tuple[str, int], dict]:
-    return {(r["qhash"], int(r["memory_id"])): r for r in _read_jsonl(_p("judge_cache.jsonl"))}
+def _judge_cache(model: str) -> dict[tuple[str, int], dict]:
+    """Verdicts from one judge model. Models are never mixed in a stratum."""
+    return {(r["qhash"], int(r["memory_id"])): r for r in _read_jsonl(_p("judge_cache.jsonl"))
+            if r.get("model") == model}
 
 
 def _append_cache(rows: list[dict]) -> None:
@@ -296,14 +298,16 @@ def cmd_agreement(n: int, model: str, batch_size: int, max_calls: Optional[int])
     rng.shuffle(pairs)
     pairs = pairs[:n]
     pairs.sort(key=lambda p: p[0]["qid"])  # a turn's items sit together
-    cache = _judge_cache()
+    cache = _judge_cache(model)
     texts = _memtexts(m for _, m, _ in pairs)
     todo = [{"qhash": q["qhash"], "memory_id": m, "query": q["query"], "mem": texts[m]}
             for q, m, _ in pairs if (q["qhash"], m) not in cache and m in texts]
     print(f"agreement sample {len(pairs)}, to judge {len(todo)}")
     if todo:
         _judge_items(todo, model, "agreement", batch_size, max_calls)
-    report_agreement(pairs, _judge_cache())
+    res = report_agreement(pairs, _judge_cache(model))
+    res["model"] = model
+    _write_jsonl(_p(f"agreement-{model}.jsonl"), [res])
 
 
 def report_agreement(pairs: list[tuple[dict, int, int]], cache: dict) -> dict:
@@ -335,7 +339,6 @@ def report_agreement(pairs: list[tuple[dict, int, int]], cache: dict) -> dict:
     }
     res["judge_stratum_valid"] = bool(res["clear_agreement"] is not None and res["clear_agreement"] >= 0.80)
     print(json.dumps(res, indent=2))
-    _write_jsonl(_p("agreement.jsonl"), [res])
     return res
 
 
@@ -346,7 +349,7 @@ def cmd_judge(configs: list[str], model: str, batch_size: int, max_calls: Option
         for r in _read_jsonl(_p("runs", f"{c}.jsonl")):
             if queries.get(r["qid"], {}).get("judge"):
                 pooled.setdefault(r["qid"], set()).update(r["ids"])
-    cache = _judge_cache()
+    cache = _judge_cache(model)
     want = [(queries[qid], m) for qid in sorted(pooled) for m in sorted(pooled[qid])
             if (queries[qid]["qhash"], m) not in cache]
     texts = _memtexts(m for _, m in want)
@@ -414,15 +417,18 @@ def build_report(configs: list[str], queries: list[dict], runs: dict[str, dict[s
     return report
 
 
-def cmd_report(configs: list[str], subset_file: Optional[str] = None) -> dict:
+def cmd_report(configs: list[str], model: str, subset_file: Optional[str] = None) -> dict:
     queries = _read_jsonl(_p("queries.jsonl"))
     runs = {c: {r["qid"]: r["ids"] for r in _read_jsonl(_p("runs", f"{c}.jsonl"))} for c in configs}
     subset = None
     if subset_file:
         subset = {line.strip() for line in open(subset_file, encoding="utf-8") if line.strip()}
-    agreement = _read_jsonl(_p("agreement.jsonl"))
-    rep = build_report(configs, queries, runs, _judge_cache(), subset)
+    agreement = _read_jsonl(_p(f"agreement-{model}.jsonl"))
+    rep = build_report(configs, queries, runs, _judge_cache(model), subset)
+    rep["judge_model"] = model
     rep["judge_stratum_valid"] = bool(agreement and agreement[-1].get("judge_stratum_valid"))
+    if not rep["judge_stratum_valid"]:
+        rep["note"] = "judge stratum unvalidated: use agent-stratum metrics only"
     print(json.dumps(rep, indent=2, sort_keys=True))
     return rep
 
@@ -443,6 +449,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         else:
             j.add_argument("--configs", required=True)
     rp = sub.add_parser("report"); rp.add_argument("--configs", required=True); rp.add_argument("--subset")
+    rp.add_argument("--model", default="sonnet", help="judge model whose verdicts to report")
     a = ap.parse_args(argv)
     if a.cmd == "snapshot":
         cmd_snapshot(a.force)
@@ -455,7 +462,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     elif a.cmd == "judge":
         cmd_judge(a.configs.split(","), a.model, a.batch_size, a.max_calls)
     elif a.cmd == "report":
-        cmd_report(a.configs.split(","), a.subset)
+        cmd_report(a.configs.split(","), a.model, a.subset)
 
 
 if __name__ == "__main__":

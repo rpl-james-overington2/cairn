@@ -54,7 +54,8 @@ def test_build_report_compares_paired_queries():
     assert rep["vs_baseline"]["other"]["agent_g3_recall"]["mean_diff"] == 1.0
 
 
-def test_report_agreement_gate():
+def test_report_agreement_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "EVAL_DIR", str(tmp_path))
     qs = [_q(f"s:{i}", {}) for i in range(10)]
     pairs = [(qs[i], i, 3 if i < 5 else 0) for i in range(10)]
     good = {(qs[i]["qhash"], i): {"grade": 3 if i < 5 else 0} for i in range(10)}
@@ -96,3 +97,12 @@ def test_applied_config_restores(monkeypatch):
     with ev.applied_config("t2"):
         assert cfg.X_EVAL_TEST_ATTR == 5
     assert not hasattr(cfg, "X_EVAL_TEST_ATTR")
+
+
+def test_judge_cache_is_per_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "EVAL_DIR", str(tmp_path))
+    ev._append_cache([{"qhash": "a", "memory_id": 1, "grade": 3, "model": "m1"},
+                      {"qhash": "a", "memory_id": 1, "grade": 0, "model": "m2"}])
+    assert ev._judge_cache("m1")[("a", 1)]["grade"] == 3
+    assert ev._judge_cache("m2")[("a", 1)]["grade"] == 0
+    assert ev._judge_cache("m3") == {}
