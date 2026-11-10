@@ -1746,11 +1746,30 @@ def check():
             else:
                 fail("memories_fts table missing")
 
-            required_indexes = {"idx_memories_type", "idx_memories_topic", "idx_memories_project", "idx_metrics_event", "idx_history_memory_id"}
+            required_indexes = {"idx_memories_type", "idx_memories_topic", "idx_memories_project", "idx_history_memory_id", "idx_memories_superseded_by"}
             existing_indexes = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
             ).fetchall()}
             missing_indexes = required_indexes - existing_indexes
+            # metrics lives in the ephemeral DB, so its index is checked there.
+            try:
+                from cairn.config import EPHEMERAL_DB_PATH
+                _e = sqlite3.connect(f"file:{EPHEMERAL_DB_PATH}?mode=ro", uri=True)
+                try:
+                    if not _e.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                                      "AND name='idx_metrics_event'").fetchone():
+                        missing_indexes.add("idx_metrics_event (ephemeral)")
+                finally:
+                    _e.close()
+            except Exception:
+                pass
+
+            from cairn.init_db import SCHEMA_VERSION_EXPECTED
+            _sv = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] or 0
+            if _sv >= SCHEMA_VERSION_EXPECTED:
+                ok(f"Schema version {_sv} (code expects {SCHEMA_VERSION_EXPECTED})")
+            else:
+                fail(f"Schema version {_sv} behind code ({SCHEMA_VERSION_EXPECTED}) — run init_db.py or restart the daemon")
             if not missing_indexes:
                 ok("All required indexes present")
             else:

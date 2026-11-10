@@ -592,6 +592,15 @@ def run_server():
     if os.path.exists(SOCKET_PATH):
         os.unlink(SOCKET_PATH)
 
+    # Bring the durable schema up to the code's version before serving writes.
+    try:
+        from cairn.init_db import ensure_schema
+        _before, _after = ensure_schema()
+        if _after != _before:
+            print(f"Schema migrated v{_before} -> v{_after}")
+    except Exception as e:  # noqa: BLE001 — a failed migration is reported by query.py --check
+        print(f"Schema check failed: {e}")
+
     # Load model eagerly
     print("Loading embedding model...")
     from cairn import embeddings as emb

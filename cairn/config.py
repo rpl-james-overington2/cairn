@@ -707,6 +707,15 @@ CONSOLIDATION_MAX_CLUSTER_SIZE = 10        # Cap cluster size for LLM summarisat
 # === Contradiction detection ===
 CONTRADICTION_SIMILARITY_THRESHOLD = 0.70  # Balance coverage vs pair count (1935 pairs at 0.70)
 CONTRADICTION_MAX_PAIRS = 2000             # High enough for full coverage at 0.70 threshold
+# Which Haiku verdicts phase 4 archives. EXECUTED (older = plan, newer = it was
+# built) is off: a sample of stored EXECUTED verdicts on 11 Nov 2026 archived
+# durable facts and reusable skills merely because a later memory used them.
+# SUPERSEDED stays on. Ingested reference chunks are never archived here; their
+# source sync owns their freshness.
+import os as _os_ct
+CONTRADICTION_ARCHIVE_EXECUTED = _os_ct.environ.get("CAIRN_CONTRADICTION_ARCHIVE_EXECUTED", "0") == "1"
+del _os_ct
+CONTRADICTION_ARCHIVE_SKIP_TYPES = ("reference",)
 
 # === Concurrency ===
 DB_BUSY_TIMEOUT_MS = 5000          # SQLite busy timeout — wait up to 5s for lock release

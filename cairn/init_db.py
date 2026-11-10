@@ -19,6 +19,13 @@ import uuid
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "cairn.db")
 
+# Highest durable schema version this code writes. Bump it in the same commit as
+# any new `schema_version` row below. ensure_schema() compares it with the
+# database so a checkout that is pulled without re-running install.sh still
+# migrates (a missing column otherwise fails only at the first write that needs
+# it — the nightly supersession job failed this way from 20 Sep to 11 Nov 2026).
+SCHEMA_VERSION_EXPECTED = 17
+
 # Tables owned by the ephemeral DB (all created by init_ephemeral below). Single
 # source of truth so the hook self-heal probe (hooks.hook_helpers.get_ephemeral_conn)
 # verifies the FULL set and can never silently fall behind a newly-added table —
@@ -30,8 +37,9 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "cairn.db")
 EPHEMERAL_TABLES = ("metrics", "hook_state", "pair_assessments",
                     "pending_writes", "calibration_deliveries", "memory_deliveries")
 
-def init():
-    conn = sqlite3.connect(DB_PATH)
+def init(path=None):
+    db_path = path or DB_PATH
+    conn = sqlite3.connect(db_path)
     # Enable WAL mode for concurrent access (persistent across connections)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
@@ -652,10 +660,44 @@ def init():
         conn.execute(
             "INSERT INTO schema_version (version, description) VALUES (15, 'ab_experiments table — automated write-side A/B assessment + changeover tracking')"
         )
+    # v17 — records the memories.superseded_by column (added to the column loop
+    # above without a version row) so ensure_schema() can detect its absence.
+    if not conn.execute("SELECT 1 FROM schema_version WHERE version = 17").fetchone():
+        conn.execute(
+            "INSERT INTO schema_version (version, description) VALUES (17, 'memories.superseded_by column + idx_memories_superseded_by (contradiction supersession target)')"
+        )
     _init_fit_pairs(conn)
     conn.commit()
     conn.close()
-    print(f"Database initialized at {DB_PATH}")
+    print(f"Database initialized at {db_path}")
+
+
+def schema_version_of(path=None):
+    """Return the highest schema_version recorded in the durable DB (0 if none)."""
+    db_path = path or DB_PATH
+    if not os.path.exists(db_path):
+        return 0
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+        return int(row[0] or 0)
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        conn.close()
+
+
+def ensure_schema(path=None):
+    """Migrate the durable DB when it is behind SCHEMA_VERSION_EXPECTED.
+
+    Returns (version_before, version_after). Safe to call on every daemon start
+    and before batch jobs: a current database costs one read-only query.
+    """
+    before = schema_version_of(path)
+    if before >= SCHEMA_VERSION_EXPECTED:
+        return before, before
+    init(path)
+    return before, schema_version_of(path)
 
 def _init_fit_pairs(conn):
     """Agent relative-fit labels — durable, see apply_fit_labels for why."""

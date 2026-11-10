@@ -10,6 +10,10 @@ Two modes sharing the same NLI infrastructure:
 2. Contradiction detection: Find unflagged negations and resolve them
    python3 cairn/consolidate.py --contradictions                # dry-run
    python3 cairn/consolidate.py --contradictions --execute      # auto-archive superseded
+
+3. Apply stored contradiction verdicts that a failed run never archived (no LLM)
+   python3 cairn/consolidate.py --apply-stored-supersessions             # dry-run
+   python3 cairn/consolidate.py --apply-stored-supersessions --execute
 """
 
 from __future__ import annotations
@@ -735,21 +739,117 @@ def assess_contradictions_haiku(contradictions: list[dict]) -> list[dict]:
     return superseded
 
 
-def execute_supersession(conn: sqlite3.Connection, superseded: list[dict]) -> int:
+def execute_supersession(conn: sqlite3.Connection, superseded: list[dict], quiet: bool = False) -> int:
     """Archive superseded memories with contradiction annotation."""
     count = 0
     for c in superseded:
         older = c["older"]
         newer = c["newer"]
         reason = f"superseded: {c.get('reason', '')} (by #{newer['id']})"
-        conn.execute(
-            "UPDATE memories SET archived_reason = ?, superseded_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        cur = conn.execute(
+            "UPDATE memories SET archived_reason = ?, superseded_by = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = ? AND archived_reason IS NULL",
             (reason, newer["id"], older["id"])
         )
-        count += 1
-        print(f"  Archived #{older['id']}: {reason[:100]}")
+        count += cur.rowcount
+        if not quiet:
+            print(f"  Archived #{older['id']}: {reason[:100]}")
     conn.commit()
     return count
+
+
+def archive_policy_skip(verdict: Optional[str], older_type: Optional[str]) -> Optional[str]:
+    """Return a skip reason if phase 4 must not archive this pair, else None."""
+    from cairn.config import CONTRADICTION_ARCHIVE_EXECUTED, CONTRADICTION_ARCHIVE_SKIP_TYPES
+    if (verdict or "").lower() == "executed" and not CONTRADICTION_ARCHIVE_EXECUTED:
+        return "executed_not_archived"
+    if older_type in CONTRADICTION_ARCHIVE_SKIP_TYPES:
+        return "type_excluded"
+    return None
+
+
+STORED_APPLY_MARKER = "[applied-from-stored-verdict]"
+
+
+def find_stored_supersessions(conn: sqlite3.Connection) -> tuple[list[dict], dict]:
+    """Return stored SUPERSEDED/EXECUTED verdicts that were never applied.
+
+    `_record_assessments` commits verdicts before phase 4 archives anything, and
+    assessed pairs are skipped on later runs, so a run that fails in phase 4
+    strands its verdicts permanently. A pair is applicable when:
+      - the older memory (memory_id_a, the lower id) is live;
+      - the newer memory is live (a verdict citing a dead memory is not reused);
+      - the older memory's content has not changed since the verdict
+        (no memory_history row after assessed_at).
+    One older memory may appear in several pairs; the pair with the newest
+    superseding memory wins. Returns (pairs, skip_counts).
+    """
+    rows = conn.execute(
+        """SELECT p.memory_id_a, p.memory_id_b, p.verdict, p.reason, p.assessed_at, o.type,
+                  o.archived_reason IS NULL AND o.deleted_at IS NULL,
+                  n.archived_reason IS NULL AND n.deleted_at IS NULL,
+                  EXISTS (SELECT 1 FROM memory_history h
+                          WHERE h.memory_id = p.memory_id_a AND h.changed_at > p.assessed_at)
+           FROM pair_assessments p
+           JOIN memories o ON o.id = p.memory_id_a
+           JOIN memories n ON n.id = p.memory_id_b
+           WHERE p.mode = 'contradiction' AND p.verdict IN ('superseded', 'executed')
+           ORDER BY p.memory_id_a, p.memory_id_b DESC"""
+    ).fetchall()
+    skips = {"older_not_live": 0, "newer_not_live": 0, "older_edited_since": 0,
+             "duplicate_older": 0, "executed_not_archived": 0, "type_excluded": 0}
+    chosen: dict[int, dict] = {}
+    for a_id, b_id, verdict, reason, assessed_at, older_type, older_live, newer_live, edited in rows:
+        policy = archive_policy_skip(verdict, older_type)
+        if policy:
+            skips[policy] += 1
+            continue
+        if not older_live:
+            skips["older_not_live"] += 1
+            continue
+        if not newer_live:
+            skips["newer_not_live"] += 1
+            continue
+        if edited:
+            skips["older_edited_since"] += 1
+            continue
+        if a_id in chosen:
+            skips["duplicate_older"] += 1
+            continue
+        chosen[a_id] = {
+            "older": {"id": a_id},
+            "newer": {"id": b_id},
+            "verdict": verdict,
+            "reason": f"{verdict}: {reason or ''} {STORED_APPLY_MARKER}".strip(),
+            "assessed_at": assessed_at,
+        }
+    return list(chosen.values()), skips
+
+
+def apply_stored_supersessions(execute: bool = False) -> dict:
+    """Archive memories whose stored contradiction verdict was never applied.
+
+    No LLM calls. Archives carry STORED_APPLY_MARKER in archived_reason, so the
+    whole set can be selected and reverted with one UPDATE.
+    """
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        pairs, skips = find_stored_supersessions(conn)
+        by_verdict: dict[str, int] = {}
+        for p in pairs:
+            by_verdict[p["verdict"]] = by_verdict.get(p["verdict"], 0) + 1
+        print(f"Stored verdicts applicable: {len(pairs)} {by_verdict}")
+        print(f"Skipped: {skips}")
+        archived = 0
+        if execute and pairs:
+            archived = execute_supersession(conn, pairs, quiet=True)
+            print(f"Archived {archived} memories (reason contains {STORED_APPLY_MARKER!r})")
+        elif pairs:
+            print("[DRY RUN] No changes made. Re-run with --execute to archive.")
+        return {"applicable": len(pairs), "by_verdict": by_verdict, "skips": skips, "archived": archived}
+    finally:
+        conn.close()
 
 
 def run_contradiction_detection(execute: bool = False, scope_ids: Optional[set[int]] = None) -> dict:
@@ -836,6 +936,18 @@ def run_contradiction_detection(execute: bool = False, scope_ids: Optional[set[i
     superseded = all_superseded
     print(f"  {len(superseded)} pairs classified as SUPERSEDED")
 
+    held_back: dict[str, int] = {}
+    archivable = []
+    for c in superseded:
+        why = archive_policy_skip(c.get("verdict"), c["older"].get("type"))
+        if why:
+            held_back[why] = held_back.get(why, 0) + 1
+        else:
+            archivable.append(c)
+    if held_back:
+        print(f"  Held back by archive policy (verdicts still recorded): {held_back}")
+    superseded = archivable
+
     archived = 0
     if superseded and execute:
         print(f"\nPhase 4: Archiving superseded memories...")
@@ -870,6 +982,11 @@ def run_contradiction_detection(execute: bool = False, scope_ids: Optional[set[i
 
 if __name__ == "__main__":
     execute = "--execute" in sys.argv
+    from cairn.init_db import ensure_schema
+    ensure_schema(DB_PATH)
+    if "--apply-stored-supersessions" in sys.argv:
+        apply_stored_supersessions(execute=execute)
+        sys.exit(0)
     scope_ids = None
     for arg in sys.argv:
         if arg.startswith("--scope-ids="):
