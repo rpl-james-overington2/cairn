@@ -698,6 +698,9 @@ def _filter_by_ce_floor(rows, floor, arm_assigned):
     return above if above else list(rows[:1])
 
 
+_SIM_SOURCES = ("content", "topic", "question")
+
+
 def find_similar(
     conn: sqlite3.Connection,
     text: str,
@@ -815,7 +818,7 @@ def find_similar(
                     "id": r["id"], "type": r["type"], "topic": r["topic"], "content": r["content"],
                     "similarity": sim, "updated_at": r["updated_at"], "project": r["project"],
                     "confidence": confidence, "depth": r["depth"],
-                    "score": 0.0,
+                    "score": 0.0, "sim_source": r.get("sim_source"),
                     "archived": True, "archived_reason": r["archived_reason"],
                 })
                 continue
@@ -827,6 +830,7 @@ def find_similar(
                 "similarity": sim, "updated_at": r["updated_at"], "project": r["project"],
                 "confidence": confidence, "session_id": r["session_id"], "depth": r["depth"],
                 "archived_reason": r["archived_reason"], "keywords": r.get("keywords"),
+                "sim_source": r.get("sim_source"),
                 "score": composite_score(sim, confidence, r["updated_at"], r["project"],
                                          current_project, r["type"], kw_ov),
             })
@@ -889,6 +893,8 @@ def find_similar(
             best_sim = S[_np.arange(S.shape[0]), best_idx].astype(_np.float64)
         else:
             best_sim = S[:, 0].astype(_np.float64)
+        # Which vector produced each row's similarity: 0 content, 1 topic, 2 question.
+        sim_src = _np.zeros(best_sim.shape[0], dtype=_np.int8)
 
         # Dual-embedding supplement (schema v8): max in topic-embedding similarity
         # against the base variants for rows that have one.
@@ -912,16 +918,20 @@ def find_similar(
                 TS = (T / t_norms) @ V[:n_base].T
                 t_best = TS.max(axis=1)
                 keep_arr = _np.array(t_keep)
+                sim_src[keep_arr[t_best > best_sim[keep_arr]]] = 1
                 best_sim[keep_arr] = _np.maximum(best_sim[keep_arr], t_best)
 
         # Per-qf supplement (schema v14): max in each memory's best question-form
         # keyword similarity. Many-to-one qf->memory mapping, so maximum.at (plain
         # fancy-index assignment would keep only the last qf row per memory).
-        try:
-            qf_rows = conn.execute(
-                "SELECT memory_id, embedding FROM memory_qf_embeddings").fetchall()
-        except Exception:
-            qf_rows = []  # pre-v14 DB
+        from cairn.config import MEMORY_QF_RETRIEVAL_ENABLED
+        qf_rows = []
+        if MEMORY_QF_RETRIEVAL_ENABLED:
+            try:
+                qf_rows = conn.execute(
+                    "SELECT memory_id, embedding FROM memory_qf_embeddings").fetchall()
+            except Exception:
+                qf_rows = []  # pre-v14 DB
         if qf_rows:
             id_to_idx = {r[0]: i for i, r in enumerate(valid_rows)}
             q_pos: list[int] = []
@@ -942,12 +952,17 @@ def find_similar(
                 q_norms = _np.linalg.norm(Q, axis=1, keepdims=True)
                 q_norms[q_norms == 0] = 1.0
                 QS = (Q / q_norms) @ V[:n_base].T
-                _np.maximum.at(best_sim, _np.array(q_pos), QS.max(axis=1))
+                q_best = _np.full(best_sim.shape[0], -_np.inf)
+                _np.maximum.at(q_best, _np.array(q_pos), QS.max(axis=1))
+                q_win = q_best > best_sim
+                sim_src[q_win] = 2
+                best_sim[q_win] = q_best[q_win]
 
         _record_embed_metric("search_matrix_ms", (_time.perf_counter() - t_search) * 1000)
 
         for i, row in enumerate(valid_rows):
             sim = float(best_sim[i])
+            source = _SIM_SOURCES[int(sim_src[i])]
             is_archived = bool(row[9])
             if is_archived:
                 if sim < MIN_INJECTION_SIMILARITY:
@@ -960,7 +975,7 @@ def find_similar(
                     "id": row[0], "type": row[1], "topic": row[2], "content": row[3],
                     "similarity": sim, "updated_at": row[5], "project": row[6],
                     "confidence": confidence, "depth": row[8],
-                    "score": 0.0,
+                    "score": 0.0, "sim_source": source,
                     "archived": True, "archived_reason": row[9],
                 })
                 continue
@@ -969,7 +984,7 @@ def find_similar(
                 "id": row[0], "type": row[1], "topic": row[2], "content": row[3],
                 "similarity": sim, "updated_at": row[5], "project": row[6],
                 "confidence": confidence, "session_id": row[10], "depth": row[8],
-                "archived_reason": row[9], "keywords": row[11],
+                "archived_reason": row[9], "keywords": row[11], "sim_source": source,
                 "score": composite_score(sim, confidence, row[5], row[6], current_project, row[1], kw_ov),
             })
     _record_embed_metric("fanout_ms", (_time.perf_counter() - t_fanout) * 1000)

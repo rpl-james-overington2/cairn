@@ -219,6 +219,8 @@ def _score_components(r: dict[str, Any]) -> Optional[str]:
                 comp[dst] = round(float(v), 6)
             except (TypeError, ValueError):
                 pass
+    if r.get("sim_source"):
+        comp["src"] = str(r["sim_source"])
     if not comp:
         return None
     import json

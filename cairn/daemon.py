@@ -293,18 +293,24 @@ def _vector_search(emb, texts, n_base, min_sim, top_k):
         best = S[np.arange(S.shape[0]), best_idx].astype(np.float64)
     else:
         best = S[:, 0].astype(np.float64)
+    src = np.zeros(best.shape[0], dtype=np.int8)  # 0 content, 1 topic, 2 question
     if cache["T"] is not None:
         TS = cache["T"] @ V[:max(1, n_base)].T
         t_best = TS.max(axis=1)
         tp = cache["t_pos"]
+        src[tp[t_best > best[tp]]] = 1
         best[tp] = np.maximum(best[tp], t_best)
-    if cache.get("Q") is not None:
+    from cairn.config import MEMORY_QF_RETRIEVAL_ENABLED
+    if MEMORY_QF_RETRIEVAL_ENABLED and cache.get("Q") is not None:
         # Per-qf symmetric supplement (schema v14): a memory scores as its best
         # question-form keyword match. maximum.at handles the many-to-one qf->memory
         # mapping (plain fancy-index assignment would keep only the LAST qf row).
         QS = cache["Q"] @ V[:max(1, n_base)].T
-        q_best = QS.max(axis=1)
-        np.maximum.at(best, cache["q_pos"], q_best)
+        q_best = np.full(best.shape[0], -np.inf)
+        np.maximum.at(q_best, cache["q_pos"], QS.max(axis=1))
+        q_win = q_best > best
+        src[q_win] = 2
+        best[q_win] = q_best[q_win]
 
     order = np.argsort(-best)
     out = []
@@ -314,6 +320,7 @@ def _vector_search(emb, texts, n_base, min_sim, top_k):
             break
         m = dict(cache["meta"][i])
         m["similarity"] = s
+        m["sim_source"] = ("content", "topic", "question")[int(src[i])]
         out.append(m)
     return out
 

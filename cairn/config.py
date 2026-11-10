@@ -332,6 +332,11 @@ L1_5_TOPIC_STICKY_SIM = 0.80       # cos(current, last-searched) >= this = same 
 # max similarity per memory. ~7x more dot products per search (no extra model inference).
 # Benchmarked: lifts MRR from 0.969→1.000 on easy benchmark, 0.875→0.881 on hard benchmark.
 QUERY_EXPANSION_FANOUT = True       # Enable type-prefix fan-out in find_similar()
+# Per-question supplement (schema v14): a memory also scores as its best
+# question-form keyword vector. Read side only; the sidecar is written either way.
+import os as _os_qf
+MEMORY_QF_RETRIEVAL_ENABLED = _os_qf.environ.get("CAIRN_MEMORY_QF_RETRIEVAL", "1") == "1"
+del _os_qf
 
 # === RRF (Reciprocal Rank Fusion) ===
 # Fuses FTS5 keyword search with vector semantic search. Higher k smooths rank differences.
