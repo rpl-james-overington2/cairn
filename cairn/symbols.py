@@ -169,7 +169,13 @@ def _scan_span(abs_path: str, name: str):
                     depth -= 1
             else:
                 if started and depth == 0:
-                    return ("Function", i + 1, j + 1)
+                    first = i
+                    # K&R / lwIP style puts the return type on the line above
+                    # (err_t, then tcpip_input(...)); the graph span includes it.
+                    if l.lstrip().startswith(name) and i > 0 and lines[i - 1].strip() \
+                            and not lines[i - 1].rstrip().endswith((";", "}", "{", ")")):
+                        first = i - 1
+                    return ("Function", first + 1, j + 1)
                 continue
             break
     return None
@@ -195,6 +201,14 @@ def resolve(ref: str, cwd: Optional[str] = None) -> Optional[dict]:
         if not root:
             return None
         abs_path = str(Path(root, ref))
+        if not Path(abs_path).is_file():
+            # The main checkout may be on a branch without the file: take the
+            # most recently changed worktree of the same repo that has it.
+            wts = [l[9:] for l in _git(root, "worktree", "list", "--porcelain").splitlines()
+                   if l.startswith("worktree ")]
+            hits = [Path(w, ref) for w in wts if Path(w, ref).is_file()]
+            if hits:
+                abs_path = str(max(hits, key=lambda p: p.stat().st_mtime))
     else:
         abs_path = str(Path(cwd, ref)) if not os.path.isabs(ref) else ref
     if not Path(abs_path).is_file():

@@ -153,3 +153,14 @@ def test_context_pack_isolated_has_no_memories(repo, cairn_db, monkeypatch):
     assert "Memories:" in graph.context_pack("bump", str(repo))
     monkeypatch.setenv("CAIRN_ISOLATED", "1")
     assert "Memories:" not in graph.context_pack("bump", str(repo))
+
+
+# Verifies: a repo-qualified ref whose file exists only on a branch checked out
+# in a worktree (not in the main checkout) still resolves, through the worktree.
+def test_repo_ref_falls_back_to_worktree(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(symbols, "find_repo", lambda name, cwd=None: str(repo) if name == "demo-repo" else None)
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "feature", str(wt)], check=True)
+    (wt / "src" / "new.c").write_text("int fresh(void)\n{\n    return 3;\n}\n")
+    k = symbols.resolve("demo-repo:src/new.c::fresh", cwd="/")
+    assert k and k["symbol"] == "fresh" and k["path"].startswith(str(wt))
