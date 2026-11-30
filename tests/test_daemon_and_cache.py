@@ -112,6 +112,32 @@ def test_is_running_stale_pid():
     assert not os.path.exists(pid_path)  # Should clean up stale file
 
 
+# Verifies: a launcher without XDG_RUNTIME_DIR (cron) resolves the same runtime
+# directory as one with it (a terminal session). The singleton lock lives in
+# that directory, so a mismatch gives each launcher its own daemon.
+def test_runtime_base_same_with_and_without_xdg():
+    """The per-user runtime directory is derived from the uid when XDG is unset."""
+    from cairn import daemon
+    per_user = f"/run/user/{os.getuid()}"
+    real_isdir = os.path.isdir
+
+    with patch.object(daemon.os.path, "isdir", lambda p: p == per_user or real_isdir(p)), \
+         patch.object(daemon.os, "access", lambda p, mode: True):
+        without_xdg = daemon._resolve_runtime_base({})
+    with_xdg = daemon._resolve_runtime_base({"XDG_RUNTIME_DIR": per_user})
+    assert without_xdg == with_xdg == per_user
+
+
+# Verifies: an explicit override wins, and /tmp remains the fallback where no
+# per-user runtime directory exists.
+def test_runtime_base_override_and_fallback():
+    from cairn import daemon
+    assert daemon._resolve_runtime_base(
+        {"CAIRN_RUNTIME_DIR": "/a", "XDG_RUNTIME_DIR": "/b"}) == "/a"
+    with patch.object(daemon.os.path, "isdir", lambda p: False):
+        assert daemon._resolve_runtime_base({}) == "/tmp"
+
+
 # Verifies: a second daemon cannot start alongside a live one. run_server()
 # unlinks the socket and overwrites the PID file, so without this lock the
 # loser was left blocked in accept() holding ~1.6 GB until its idle timeout.

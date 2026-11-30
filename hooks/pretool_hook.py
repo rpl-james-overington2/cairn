@@ -142,6 +142,28 @@ def _maybe_stage_graph_directive(session_id: str, command: str, graph_present: b
         return
 
 
+def _graph_root_for_command(command: str, cwd: str) -> Optional[str]:
+    """Repo root of the graph a Bash command is aimed at, when that is not cwd.
+
+    A review works in worktrees outside the session directory, each with its
+    own graph, and searches them by path. Looking for a graph under cwd alone
+    misses every one of those searches. Returns None when the command names no
+    path under a graph, so the caller keeps its cwd behaviour."""
+    for token in re.findall(r"""(?:^|[\s'"=])((?:~|/)[^\s'"|;&<>()]+)""", command or ""):
+        d = os.path.expanduser(token)
+        if not os.path.exists(d):
+            continue
+        d = os.path.realpath(d if os.path.isdir(d) else os.path.dirname(d))
+        while True:
+            if os.path.exists(os.path.join(d, ".code-review-graph", "graph.db")):
+                return None if d == os.path.realpath(cwd) else d
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+    return None
+
+
 def _edit_intent_symbol(tool_name: str, tool_input: dict, edited_files: list):
     """(symbol, def_file_abspath) for a symbol whose DEFINITION lives in a file
     being edited this call, or None. Ties served callers to the symbol actually
@@ -183,7 +205,8 @@ def _edit_intent_symbol(tool_name: str, tool_input: dict, edited_files: list):
 
 def symbol_context_block(symbol: str, max_callers: int = 8,
                           include_impact: bool = True,
-                          include_callers: bool = True) -> Optional[str]:
+                          include_callers: bool = True,
+                          repo_root: Optional[str] = None) -> Optional[str]:
     """Served (not reminded) structural context for a resolved symbol, scoped
     to keep token overhead low and avoid duplicating Tier-2 file context:
 
@@ -198,18 +221,22 @@ def symbol_context_block(symbol: str, max_callers: int = 8,
     from cairn.graph import impact, callers
     imp = None
     if include_impact:
-        imp = impact(symbol)
+        imp = impact(symbol, repo_root)
         if imp.startswith("Symbol not found"):
             return None
     header = f"CODE GRAPH — {symbol}" + (f"  [{imp}]" if imp else "")
+    # A graph that is not the session's own (a review worktree named in the
+    # command) has to be named in the follow-up, or it would query the wrong one.
+    at = f"--repo {repo_root} " if repo_root else ""
     if not include_callers:
         # Grep path: impact + a pointer to expand on demand. No caller query.
-        return header + f"\n  expand: cairn-graph --callers {symbol} · --context-pack {symbol}"
-    call = callers(symbol)
+        return header + f"\n  expand: cairn-graph {at}--callers {symbol} · {at}--context-pack {symbol}"
+    call = callers(symbol, repo_root, text=False)  # edges only: no text search inside a hook
     if call.startswith("Symbol not found"):
         # Only reachable when include_impact was False (existence unverified).
         return header + "\n  callers:\n    (none)" if include_impact else None
-    caller_lines = [] if call.startswith("No callers") else call.splitlines()
+    caller_lines = [] if call.startswith("No callers") else [
+        ln for ln in call.splitlines() if not ln.startswith("#")]
     shown = caller_lines[:max_callers]
     more = len(caller_lines) - len(shown)
     body = "\n".join(f"    {ln}" for ln in shown) if shown else "    (none)"
@@ -657,8 +684,11 @@ def main() -> None:
         from cairn.graph import _GENERIC_HUBS
         command = tool_input.get("command") or ""
         gdb = os.path.join(cwd, ".code-review-graph", "graph.db")
-        graph_present = os.path.exists(gdb)
         symbol = (_looks_like_code_search(command) if tool_name == "Bash" else None)
+        # A search aimed at another repo's path (a review worktree) is answered
+        # from that repo's graph, not the session's.
+        search_root = _graph_root_for_command(command, cwd) if symbol else None
+        graph_present = os.path.exists(gdb) or bool(search_root)
         origin = "grep" if symbol else None
         sym_def_file = None
         # Is this call a code edit at all? (Native edit tool, or a Bash cch-edit/
@@ -683,7 +713,8 @@ def main() -> None:
         if symbol and graph_present:
             sym_seen_raw = load_hook_state(session_id, "graph_symbols_seen") or ""
             sym_seen = set(sym_seen_raw.split("\n")) if sym_seen_raw else set()
-            if symbol not in sym_seen:
+            seen_key = f"{search_root}::{symbol}" if search_root else symbol
+            if seen_key not in sym_seen:
                 # Scope the block to cut overhead and avoid duplicating Tier-2:
                 #  - grep -> impact one-liner only (list is one --callers away);
                 #  - edit -> caller list, with the impact line dropped when
@@ -697,12 +728,13 @@ def main() -> None:
                     block = symbol_context_block(
                         symbol, max_callers=GRAPH_SYMBOL_CONTEXT_MAX_CALLERS,
                         include_impact=not tier2_covered,
-                        include_callers=(origin == "edit"))
+                        include_callers=(origin == "edit"),
+                        repo_root=search_root if origin == "grep" else None)
                 except Exception as _e:
                     log(f"symbol_context_block failed open: {type(_e).__name__}: {_e}")
                 if block:
                     sections.append(block)
-                    sym_seen.add(symbol)
+                    sym_seen.add(seen_key)
                     save_hook_state(session_id, "graph_symbols_seen", "\n".join(sym_seen))
                     log(f"graph symbol context served ({origin}): {symbol}")
                     record_metric(session_id, "graph_symbol_context_served", symbol)

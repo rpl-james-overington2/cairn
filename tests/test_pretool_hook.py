@@ -617,3 +617,52 @@ def test_grep_of_generic_hub_not_served():
         output_text, exit_code = run_main(hook_input, db_path)
     assert exit_code == 0
     assert "SHOULD NOT APPEAR" not in output_text
+
+
+# --- a search aimed at another repo's path is answered from that repo's graph ---
+
+def _graphed_dir(root):
+    os.makedirs(os.path.join(root, ".code-review-graph"), exist_ok=True)
+    open(os.path.join(root, ".code-review-graph", "graph.db"), "w").close()
+    os.makedirs(os.path.join(root, "src"), exist_ok=True)
+    open(os.path.join(root, "src", "mod.py"), "w").close()
+    return root
+
+
+def test_graph_root_found_from_a_path_in_the_command(tmp_path):
+    wt = _graphed_dir(str(tmp_path / "repo" / ".worktrees" / "feat"))
+    session = str(tmp_path / "elsewhere")
+    os.makedirs(session)
+    cmd = f"rg -n 'my_func' {wt}/src/mod.py"
+    assert pretool_hook._graph_root_for_command(cmd, session) == os.path.realpath(wt)
+
+
+def test_graph_root_is_none_for_the_session_repo_and_for_ungraphed_paths(tmp_path):
+    cwd = _graphed_dir(str(tmp_path / "repo"))
+    assert pretool_hook._graph_root_for_command(f"rg -n my_func {cwd}/src", cwd) is None
+    assert pretool_hook._graph_root_for_command("rg -n my_func /nonexistent/path", cwd) is None
+    assert pretool_hook._graph_root_for_command("rg -n my_func src/", cwd) is None
+
+
+def test_symbol_grep_in_a_worktree_is_served_from_that_worktrees_graph(tmp_path):
+    db_path, conn = fresh_db()
+    conn.close()
+    wt = _graphed_dir(str(tmp_path / "repo" / ".worktrees" / "feat"))
+    session = str(tmp_path / "elsewhere")   # no graph here
+    os.makedirs(session)
+    hook_input = {
+        "tool_name": "Bash", "session_id": "wtsess", "cwd": session,
+        "tool_input": {"command": f"rg -n 'my_func' {wt}/src/mod.py"},
+    }
+    with patch("hooks.pretool_hook.symbol_context_block", return_value="CODE GRAPH — my_func") as block:
+        output_text, exit_code = run_main(hook_input, db_path)
+    assert exit_code == 0
+    assert block.call_args.kwargs["repo_root"] == os.path.realpath(wt)
+    assert "CODE GRAPH — my_func" in json.loads(output_text)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_symbol_context_block_names_the_repo_in_the_follow_up(tmp_path):
+    with patch("cairn.graph.impact", return_value="callers:2 tests:0 files:1") as impact:
+        out = pretool_hook.symbol_context_block("my_func", include_callers=False, repo_root="/wt")
+    impact.assert_called_once_with("my_func", "/wt")
+    assert "cairn-graph --repo /wt --callers my_func" in out

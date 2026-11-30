@@ -49,7 +49,27 @@ CAIRN_DIR = os.path.dirname(__file__)
 # the (possibly network-mounted) repo checkout. Keyed by a hash of CAIRN_DIR
 # so multiple installs on the same machine don't collide.
 import hashlib as _hashlib
-_RUNTIME_BASE = os.environ.get("CAIRN_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+def _resolve_runtime_base(environ=None) -> str:
+    """Pick the directory that holds the socket, PID file and singleton lock.
+
+    Every launcher must resolve the same path, or each one starts its own
+    daemon behind its own lock. Cron runs without XDG_RUNTIME_DIR while
+    terminal sessions have it, so the per-user runtime directory is derived
+    from the uid when the variable is absent. /tmp is the fallback only where
+    that directory does not exist (no login session, or a non-systemd host).
+    """
+    environ = os.environ if environ is None else environ
+    explicit = environ.get("CAIRN_RUNTIME_DIR") or environ.get("XDG_RUNTIME_DIR")
+    if explicit:
+        return explicit
+    if hasattr(os, "getuid"):
+        per_user = f"/run/user/{os.getuid()}"
+        if os.path.isdir(per_user) and os.access(per_user, os.W_OK | os.X_OK):
+            return per_user
+    return "/tmp"
+
+
+_RUNTIME_BASE = _resolve_runtime_base()
 _INSTALL_KEY = _hashlib.sha256(os.path.abspath(CAIRN_DIR).encode()).hexdigest()[:10]
 _RUNTIME_DIR = os.path.join(_RUNTIME_BASE, f"cairn-{_INSTALL_KEY}")
 os.makedirs(_RUNTIME_DIR, exist_ok=True)

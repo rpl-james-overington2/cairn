@@ -626,3 +626,134 @@ class TestFileContextBlock:
         block = graph.file_context_block(str(graph_repo / "src" / "bar.py"),
                                          repo_root=str(graph_repo), max_symbols=1)
         assert block is not None
+
+
+# ---------------------------------------------------------------------------
+# callers: name-only labels, text mentions, relative paths
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def cpp_repo(tmp_path):
+    """A repo whose graph stores absolute paths and misses a bound callback."""
+    graph_dir = tmp_path / ".code-review-graph"
+    graph_dir.mkdir()
+    conn = sqlite3.connect(str(graph_dir / "graph.db"))
+    conn.execute(NODES_SCHEMA)
+    conn.execute(EDGES_SCHEMA)
+    now = time.time()
+    src = tmp_path / "src"
+    src.mkdir()
+    node_cpp = src / "node.cpp"
+    node_cpp.write_text(
+        "void Node::on_message(const Msg & m) {}\n"
+        "void Node::spin() { on_message(last_); }\n"
+        "Node::Node() {\n"
+        "  sub_ = create_subscription<Msg>(\n"
+        "    \"/vehicle/state\", 10, std::bind(&Node::on_message, this, _1));\n"
+        "  // on_message is bound above\n"
+        "  declare_parameter(\"rate_hz\", 10.0);\n"
+        "}\n")
+    (src / "node.hpp").write_text("class Node {\n  void on_message(const Msg & m);\n};\n")
+    (src / "other.cpp").write_text("void Other::on_message() {}\n")
+    (tmp_path / "msg").mkdir()
+    (tmp_path / "msg" / "State.msg").write_text("# vehicle state\nfloat32 speed_mps\nuint8 mode\n")
+    (tmp_path / "params.yaml").write_text("node:\n  ros__parameters:\n    rate_hz: 20.0\n")
+    ins = ("INSERT INTO nodes (kind, name, qualified_name, file_path, line_start, line_end, language, "
+           "is_test, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    conn.execute(ins, ("Function", "on_message", f"{node_cpp}::Node.on_message", str(node_cpp), 1, 1, "cpp", 0, now))
+    conn.execute(ins, ("Function", "spin", f"{node_cpp}::Node.spin", str(node_cpp), 2, 2, "cpp", 0, now))
+    conn.execute(ins, ("Function", "on_message", f"{src / 'other.cpp'}::Other.on_message",
+                       str(src / "other.cpp"), 1, 1, "cpp", 0, now))
+    conn.execute("INSERT INTO edges (kind, source_qualified, target_qualified, file_path, line) VALUES (?, ?, ?, ?, ?)",
+                 ("CALLS", f"{node_cpp}::Node.spin", "on_message", str(node_cpp), 2))
+    conn.commit()
+    conn.close()
+    return tmp_path
+
+
+needs_rg = pytest.mark.skipif(__import__("shutil").which("rg") is None, reason="rg not installed")
+
+
+class TestCallersBeyondEdges:
+
+    def test_paths_are_relative_to_the_repo(self, cpp_repo):
+        result = graph.callers("spin", repo_root=str(cpp_repo), text=False)
+        assert result == "No callers found for spin"
+        result = graph.callers("on_message", repo_root=str(cpp_repo), text=False)
+        assert f"# paths relative to {cpp_repo}" in result
+        assert "src/node.cpp:2  src/node.cpp::Node.spin" in result
+        assert str(cpp_repo) not in result.split("\n", 1)[1]
+
+    def test_name_only_match_reports_how_many_symbols_share_the_name(self, cpp_repo):
+        result = graph.callers("on_message", repo_root=str(cpp_repo), text=False)
+        assert "[name-only, 2 candidates]" in result
+
+    @needs_rg
+    def test_bound_callback_and_declaration_are_listed_as_text_mentions(self, cpp_repo):
+        result = graph.callers("on_message", repo_root=str(cpp_repo))
+        assert "src/node.cpp:5  [ref]" in result
+        assert "src/node.hpp:2  [decl]" in result
+
+    @needs_rg
+    def test_text_mentions_skip_edges_definitions_and_comments(self, cpp_repo):
+        mentions = graph.callers("on_message", repo_root=str(cpp_repo)).split("no graph edge", 1)[1]
+        assert "src/node.cpp:1 " not in mentions      # the definition
+        assert "src/node.cpp:2 " not in mentions      # already an edge
+        assert "src/node.cpp:6 " not in mentions      # a comment
+
+    def test_text_false_leaves_only_edges(self, cpp_repo):
+        assert "no graph edge" not in graph.callers("on_message", repo_root=str(cpp_repo), text=False)
+
+
+@needs_rg
+class TestInterfaces:
+
+    def test_lists_string_bound_names_across_a_line_break(self, cpp_repo):
+        result = graph.interfaces(repo_root=str(cpp_repo))
+        assert "sub    /vehicle/state  src/node.cpp:4" in result
+        assert "param  rate_hz  src/node.cpp:7" in result
+
+    def test_name_lookup_adds_config_mentions(self, cpp_repo):
+        result = graph.interfaces("rate_hz", repo_root=str(cpp_repo))
+        assert "param  rate_hz  src/node.cpp:7" in result
+        assert "params.yaml:3" in result
+
+    def test_name_lookup_finds_message_fields(self, cpp_repo):
+        result = graph.interfaces("speed_mps", repo_root=str(cpp_repo))
+        assert "field  float32 speed_mps  msg/State.msg:2" in result
+
+    def test_unknown_name(self, cpp_repo):
+        assert graph.interfaces("no_such_topic", repo_root=str(cpp_repo)) == \
+            "No interface or mention found for no_such_topic"
+
+
+class TestRepoFlag:
+
+    def test_repo_flag_selects_the_graph(self, cpp_repo, tmp_path_factory, monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path_factory.mktemp("elsewhere"))
+        monkeypatch.setattr("sys.argv", ["cairn-graph", "--repo", str(cpp_repo), "--location", "spin"])
+        graph.main()
+        assert "src/node.cpp:2-2" in capsys.readouterr().out
+
+    def test_repo_flag_without_a_path_prints_usage(self, monkeypatch, capsys):
+        monkeypatch.setattr("sys.argv", ["cairn-graph", "--callers", "x", "--repo"])
+        with pytest.raises(SystemExit):
+            graph.main()
+        assert "Usage" in capsys.readouterr().out
+
+
+class TestCallersOfSymbolDefinedElsewhere:
+
+    def test_calls_by_name_are_found_without_a_node(self, cpp_repo):
+        conn = sqlite3.connect(str(cpp_repo / ".code-review-graph" / "graph.db"))
+        conn.execute("INSERT INTO edges (kind, source_qualified, target_qualified, file_path, line) "
+                     "VALUES ('CALLS', ?, 'vendor_init', ?, 3)",
+                     (f"{cpp_repo}/src/node.cpp::Node.Node", f"{cpp_repo}/src/node.cpp"))
+        conn.commit()
+        conn.close()
+        result = graph.callers("vendor_init", repo_root=str(cpp_repo), text=False)
+        assert "not defined in this repo" in result
+        assert "src/node.cpp:3  src/node.cpp::Node.Node  [name-only, defined outside this repo]" in result
+
+    def test_still_not_found_when_nothing_names_it(self, cpp_repo):
+        assert graph.callers("absent_everywhere", repo_root=str(cpp_repo)) == "Symbol not found: absent_everywhere"

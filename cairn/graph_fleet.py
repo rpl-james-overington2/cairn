@@ -144,6 +144,32 @@ def discover_repos(roots: Optional[list[str]] = None, max_depth: int = 2) -> lis
     return sorted(found)
 
 
+STAMP = "CAIRN_CRG_VERSION"
+
+
+def _crg_version(crg: str) -> Optional[str]:
+    """Installed extractor version, or None when it cannot be read."""
+    ok, out = _run(crg, ["--version"], timeout=60)
+    parts = out.strip().split() if ok else []
+    return parts[-1] if parts and parts[-1][:1].isdigit() else None
+
+
+def _built_by(repo: str) -> Optional[str]:
+    try:
+        return (Path(repo) / ".code-review-graph" / STAMP).read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _stamp(repo: str, version: Optional[str]) -> None:
+    if not version:
+        return
+    try:
+        (Path(repo) / ".code-review-graph" / STAMP).write_text(version + "\n")
+    except OSError:
+        pass
+
+
 def _run(crg: str, args: list[str], timeout: int = 600) -> tuple[bool, str]:
     try:
         r = subprocess.run([crg, *args], capture_output=True, text=True, timeout=timeout)
@@ -195,8 +221,12 @@ def sweep(roots: Optional[list[str]] = None, *, build_missing: bool = True,
         return {"error": "crg-not-found"}
 
     repos = discover_repos(roots)
-    stats = {"discovered": len(repos), "built": 0, "updated": 0, "registered": 0,
+    stats = {"discovered": len(repos), "built": 0, "rebuilt": 0, "updated": 0, "registered": 0,
              "failed": [], "repos": repos}
+    # An incremental update re-parses changed files only, so a graph built by an
+    # older extractor keeps that extractor's parse of every unchanged file (C++
+    # headers parsed as C, before 2.4). A version change forces a full build.
+    version = _crg_version(crg)
     use_daemon = _watch_daemon_enabled()
     newly_registered = 0
     daemon_running, already_watched = _daemon_state(crg) if use_daemon else (False, set())
@@ -207,6 +237,7 @@ def sweep(roots: Optional[list[str]] = None, *, build_missing: bool = True,
             ok, out = _run(crg, ["build", "--repo", repo])
             if ok:
                 stats["built"] += 1
+                _stamp(repo, version)
                 if verbose:
                     print(f"built  {repo}")
             else:
@@ -214,6 +245,17 @@ def sweep(roots: Optional[list[str]] = None, *, build_missing: bool = True,
                 if verbose:
                     print(f"FAILED build {repo}: {out[:160]}", file=sys.stderr)
                 continue
+        elif present and version and _built_by(repo) != version:
+            ok, out = _run(crg, ["build", "--repo", repo], timeout=3600)
+            if ok:
+                stats["rebuilt"] += 1
+                _stamp(repo, version)
+                if verbose:
+                    print(f"rebuilt {repo} (extractor {_built_by(repo)})")
+            else:
+                stats["failed"].append(repo)
+                if verbose:
+                    print(f"FAILED rebuild {repo}: {out[:160]}", file=sys.stderr)
         elif present and refresh_existing:
             # Incremental — only re-parses changed files; ~sub-second when clean.
             ok, _ = _run(crg, ["update", "--repo", repo], timeout=300)
@@ -241,7 +283,7 @@ def sweep(roots: Optional[list[str]] = None, *, build_missing: bool = True,
 
     if verbose:
         print(f"\nfleet: {stats['discovered']} repos, {stats['built']} built, "
-              f"{stats['updated']} updated, {len(stats['failed'])} failed"
+              f"{stats['rebuilt']} rebuilt, {stats['updated']} updated, {len(stats['failed'])} failed"
               + (f", {stats['registered']} watched" if use_daemon else ""))
     return stats
 

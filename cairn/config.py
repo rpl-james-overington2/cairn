@@ -486,7 +486,10 @@ def resolve_reranker():
 #   base rules (live A/B 2026-07-02: genB-v1 engaged 50.8% n=65 vs genA-v3 15.9%
 #   n=195 — mild measurement confound acknowledged, gap too large to be artifact).
 #   genA-v4 -> genA-v5: promoted genB-v2 ('[cairn A/B — arm B] For each memory you write THIS turn, do NOT write entries wh'...) after live A/B 2026-07-27: engaged_pct_b=70.5 vs engaged_pct_a=71.2 (n_a=3466, n_b=5034).
-GENERATION_PROMPT_VERSION = "genA-v5"
+#   genB-v3 REJECTED 2026-10-12: ('[cairn A/B — arm B] For each memory you write THIS turn, if the content cites a '...) engaged_pct_b=78.3 vs engaged_pct_a=75.7 (n_a=2466, n_b=2472).
+#   genB-v4 REJECTED 2026-10-15: ('[cairn A/B — arm B] For each `decision` entry you write THIS turn, state the rej'...) engaged_pct_b=53.3 vs engaged_pct_a=75.3 (n_a=2569, n_b=30).
+#   genA-v5 -> genA-v6: promoted genB-v5 ('[cairn A/B — arm B] For each memory you write THIS turn, include one clause nami'...) after live A/B 2026-11-20: engaged_pct_b=78.1 vs engaged_pct_a=75.5 (n_a=4643, n_b=1519).
+GENERATION_PROMPT_VERSION = "genA-v6"
 
 # === Randomised reranker A/B (spec 2S.5) ===
 # Every reranker verdict to date is flag-day/time-confounded: a model change is
@@ -552,7 +555,7 @@ INGEST_PIPELINE_VERSION = "ingest-v1"
 # outcomes compare by arm via `query.py --delivery-stats`. Per-prompt randomisation;
 # subagents are excluded. Flip AB_TEST_ENABLED off to stop the experiment.
 AB_TEST_ENABLED = True
-AB_ARM_VERSIONS = {"A": GENERATION_PROMPT_VERSION, "B": "genB-v3"}
+AB_ARM_VERSIONS = {"A": GENERATION_PROMPT_VERSION, "B": "genB-v6"}
 # The single speculative variable for arm B (swap this to test a different aspect).
 # genB-v1 (question-form keywords) WON — promoted into the base rules as genA-v4.
 # genB-v2 tests write-side meta suppression: session-arc/meta entries about cairn's
@@ -562,7 +565,7 @@ AB_ARM_VERSIONS = {"A": GENERATION_PROMPT_VERSION, "B": "genB-v3"}
 # about what cairn remembers/captured are meta; domain content about the cairn
 # CODEBASE is fine.
 AB_B_INSTRUCTION = (
-    '[cairn A/B — arm B] For each memory you write THIS turn, if the content cites a count, version, or number that drifts over time (test counts, tags, line numbers, file counts), do not freeze the bare number in the memory. Either omit it and point at the command that reproduces it, or explicitly flag the entry as time-sensitive so a future reader knows to re-verify before citing it.'
+    '[cairn A/B — arm B] Write at most 2 entries THIS turn, even if more than 2 novel facts emerged. Pick the 2 most durably useful and drop the rest — forces editorial triage instead of the current soft "unless several genuinely novel facts emerged" guidance.'
 )
 
 # === Write-side A/B — future hypothesis queue ===
@@ -854,3 +857,6 @@ def _build_env_key_map():
 
 CONFIG_ENV_KEYS = _build_env_key_map()
 # auto-advanced 2026-07-27: queued candidate genB-v3 (staleness self-check on volatile facts) now testing.
+# auto-advanced 2026-10-12: queued candidate genB-v4 (structured rejected-alternatives field for decisions) now testing.
+# auto-advanced 2026-10-15: queued candidate genB-v5 (explicit retrieval-scenario framing) now testing.
+# auto-advanced 2026-11-20: queued candidate genB-v6 (hard 2-entry/turn cap) now testing.

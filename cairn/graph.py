@@ -19,11 +19,13 @@ import json
 import time
 from pathlib import Path
 
-USAGE = """Usage: cairn-graph <command> [symbol]
+USAGE = """Usage: cairn-graph [--repo PATH] <command> [symbol]
+
+--repo PATH queries the graph at or above PATH instead of the current directory.
 
 Commands:
   --location SYMBOL      Show file:line for symbol
-  --callers SYMBOL       Show what calls this symbol
+  --callers SYMBOL       Show what calls this symbol, then code mentions no edge explains
   --callees SYMBOL       Show what this symbol calls
   --tests SYMBOL         Show tests for this symbol
   --summary              Repo-level overview
@@ -32,6 +34,15 @@ Commands:
   --impact SYMBOL        One-line blast-radius summary
   --orientation          Tier-1 repo orientation block (modules/flows/hubs)
   --file-context FILE    Tier-2 structural context for a file's symbols
+  --interfaces [NAME]    ROS topics, services, actions and parameters bound by a
+                         string literal; with NAME, every use of that name
+                         (message fields, launch and config included)
+
+--workspace DB queries a review's linked workspace (cross-repo links):
+  --summary              Links by kind and repo pair, call resolution per repo
+  --callers SYMBOL       Cross-repo calls, hooks and subclasses reaching SYMBOL
+  --uses NAME            Cross-repo uses of a message, field, topic or package
+  --impact               Cross-repo links that reach the review's diff
 """
 
 
@@ -115,37 +126,134 @@ def _target_forms(qn):
     )
 
 
-def callers(symbol, repo_root=None):
-    """Get edges where target_qualified matches the symbol (any match form)."""
+def _rel(path, rr):
+    """Path relative to the repo root where it sits inside it, else unchanged."""
+    if path and os.path.isabs(path) and rr and path.startswith(rr.rstrip("/") + "/"):
+        return path[len(rr.rstrip("/")) + 1:]
+    return path
+
+
+_TEXT_GLOBS = ("py", "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "sh", "bash",
+               "js", "ts", "tsx", "java", "kt", "rs", "go")
+_TEXT_SHOWN = 15
+_TEXT_TOO_COMMON = 200
+_COMMENT_PREFIXES = ("#", "//", "/*", "*", '"""', "'''")
+_HEADER_EXTS = (".h", ".hh", ".hpp", ".hxx")
+
+
+def _text_mentions(bare, rr, covered, def_lines):
+    """Code lines that name `bare` and that no graph edge accounts for.
+
+    The extractor records calls. A callback passed by reference, a member call
+    through a pointer it could not type, and a header declaration are all
+    absent from the edges, so a clean callers list is not proof of absence.
+    Returns None when the search could not run, else (total, lines).
+    """
+    import shutil
+    import subprocess
+    rg = shutil.which("rg")
+    if not rg or len(bare) < 4:
+        return None
+    cmd = [rg, "-n", "--no-heading", "-w", "-F", bare,
+           "--glob", "!.code-review-graph", "--glob", "!.worktrees"]
+    for ext in _TEXT_GLOBS:
+        cmd += ["--glob", f"*.{ext}"]
+    try:
+        out = subprocess.run(cmd + ["."], cwd=rr, capture_output=True, text=True, timeout=20).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    hits = []
+    for raw in out.splitlines():
+        parts = raw.split(":", 2)
+        if len(parts) != 3 or not parts[1].isdigit():
+            continue
+        path, line, text = parts[0][2:] if parts[0].startswith("./") else parts[0], int(parts[1]), parts[2].strip()
+        if (path, line) in covered or (path, line) in def_lines:
+            continue
+        if text.startswith(_COMMENT_PREFIXES):
+            continue
+        label = "decl" if path.endswith(_HEADER_EXTS) and text.endswith(";") and "=" not in text else "ref"
+        hits.append(f"{path}:{line}  [{label}] {text[:90]}")
+    return len(hits), hits
+
+
+def callers(symbol, repo_root=None, text=True):
+    """Edges whose target matches the symbol, then code mentions no edge explains.
+
+    A caller matched only by bare name is labelled, with the number of symbols
+    sharing that name when there is more than one: the edge may belong to any
+    of them.
+    """
     db_path = _find_graph_db(repo_root)
+    rr = str(db_path.parent.parent)
     conn = sqlite3.connect(str(db_path)); conn.execute("PRAGMA busy_timeout=3000")
     matches = _resolve_symbol(conn, symbol)
     if not matches:
+        # Defined in another repo: this graph can still hold calls to it by name.
+        bare = symbol.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+        rows = conn.execute(
+            "SELECT DISTINCT file_path, line, source_qualified FROM edges WHERE kind = 'CALLS' AND "
+            "(target_qualified = ? OR target_qualified LIKE ? OR target_qualified LIKE ?)",
+            (bare, f"%.{bare}", f"%::{bare}")
+        ).fetchall()
         conn.close()
-        return f"Symbol not found: {symbol}"
-    qnames = [m[0] for m in matches]
+        results = [f"{_rel(fp, rr)}:{line}  {_rel(src, rr)}  [name-only, defined outside this repo]"
+                   for fp, line, src in rows]
+        found = _text_mentions(bare, rr, {(_rel(fp, rr), line) for fp, line, _s in rows}, set()) if text else None
+        if found and found[0] and found[0] <= _TEXT_TOO_COMMON:
+            results.append(f"# code mentions of '{bare}' with no graph edge ({found[0]}):")
+            results.extend(found[1][:_TEXT_SHOWN])
+            if found[0] > _TEXT_SHOWN:
+                results.append(f"# +{found[0] - _TEXT_SHOWN} more: rg -nw '{bare}'")
+        if not results:
+            return f"Symbol not found: {symbol}"
+        return "\n".join([f"# '{symbol}' is not defined in this repo; paths relative to {rr}"] + results)
     results = []
     seen = set()
-    for qn in qnames:
+    covered = set()
+    relative = False
+    def_lines = {(_rel(fp, rr), ls) for _qn, _kind, fp, ls, _le in matches}
+    bare = matches[0][0].rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+    for qn, _kind, _fp, _ls, _le in matches:
         clause, params = _target_forms(qn)
         rows = conn.execute(
-            f"SELECT file_path, line, source_qualified, kind FROM edges WHERE {clause}",
+            f"SELECT file_path, line, source_qualified, target_qualified FROM edges WHERE {clause}",
             params
         ).fetchall()
-        for fp, line, src, kind in rows:
+        for fp, line, src, tgt in rows:
             if (fp, line, src) in seen:
                 continue
             seen.add((fp, line, src))
-            results.append(f"{fp}:{line}  {src}")
+            relative = relative or _rel(fp, rr) != fp
+            covered.add((_rel(fp, rr), line))
+            note = ""
+            if tgt != qn:
+                same = conn.execute("SELECT count(*) FROM nodes WHERE name = ?", (bare,)).fetchone()[0]
+                note = f"  [name-only, {same} candidates]" if same > 1 else "  [name-only]"
+            results.append(f"{_rel(fp, rr)}:{line}  {_rel(src, rr)}{note}")
     conn.close()
+    found = _text_mentions(bare, rr, covered, def_lines) if text else None
+    if found and found[0]:
+        total, hits = found
+        if total > _TEXT_TOO_COMMON:
+            results.append(f"# {total} code mentions of '{bare}' outside the graph: too common to list")
+        else:
+            results.append(f"# code mentions of '{bare}' with no graph edge ({total}): callbacks passed by "
+                           "reference, declarations, calls the extractor missed")
+            results.extend(hits[:_TEXT_SHOWN])
+            if total > _TEXT_SHOWN:
+                results.append(f"# +{total - _TEXT_SHOWN} more: rg -nw '{bare}'")
     if not results:
         return f"No callers found for {symbol}"
+    if relative:
+        results.insert(0, f"# paths relative to {rr}")
     return "\n".join(results)
 
 
 def callees(symbol, repo_root=None):
     """Get edges where source_qualified matches the symbol."""
     db_path = _find_graph_db(repo_root)
+    rr = str(db_path.parent.parent)
     conn = sqlite3.connect(str(db_path)); conn.execute("PRAGMA busy_timeout=3000")
     matches = _resolve_symbol(conn, symbol)
     if not matches:
@@ -159,7 +267,7 @@ def callees(symbol, repo_root=None):
             (qn,)
         ).fetchall()
         for fp, line, tgt, kind in rows:
-            results.append(f"{fp}:{line}  {tgt}")
+            results.append(f"{_rel(fp, rr)}:{line}  {_rel(tgt, rr)}")
     conn.close()
     if not results:
         return f"No callees found for {symbol}"
@@ -405,6 +513,119 @@ def context_pack(symbol, repo_root=None):
     if len(result) > 2048:
         result = result[:2000] + "\n... (truncated)"
     return result
+
+
+_IFACE_CALL = None
+_IFACE_KINDS = {
+    "create_publisher": "pub", "create_subscription": "sub", "create_service": "srv",
+    "create_client": "client", "create_server": "action", "declare_parameter": "param",
+    "get_parameter": "param", "ActionServer": "action", "ActionClient": "action",
+}
+_IFACE_FILE_GLOBS = ("py", "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx")
+_IFACE_CONFIG_GLOBS = ("yaml", "yml", "xml", "launch", "json", "py", "cpp", "hpp", "h", "cc")
+
+
+def _interface_scan(rr):
+    """ROS names bound by a string literal: [(kind, name, relpath, line)].
+
+    Topics, services, actions and parameters couple by string, which the call
+    graph cannot see. A name held in a variable or constant is not found here.
+    """
+    import re
+    import shutil
+    import subprocess
+    global _IFACE_CALL
+    if _IFACE_CALL is None:
+        _IFACE_CALL = re.compile(
+            r"\b(" + "|".join(_IFACE_KINDS) + r")\b\s*(?:<[^;(){}]*?>)?\s*\(\s*"
+            r"(?:[^\"'(),]+,\s*){0,2}[\"']([^\"'\n]+)[\"']")
+    rg = shutil.which("rg")
+    if not rg:
+        return None
+    cmd = [rg, "-l", "|".join(_IFACE_KINDS), "--glob", "!.code-review-graph", "--glob", "!.worktrees"]
+    for ext in _IFACE_FILE_GLOBS:
+        cmd += ["--glob", f"*.{ext}"]
+    try:
+        files = subprocess.run(cmd + ["."], cwd=rr, capture_output=True, text=True, timeout=30).stdout.split("\n")
+    except (subprocess.SubprocessError, OSError):
+        return None
+    found = []
+    for f in filter(None, files):
+        f = f[2:] if f.startswith("./") else f
+        try:
+            body = (Path(rr) / f).read_text(errors="ignore")
+        except OSError:
+            continue
+        for m in _IFACE_CALL.finditer(body):
+            if len(m.group(2).strip("/")) < 2:
+                continue  # "/" + name: the literal is a separator, not the interface
+            found.append((_IFACE_KINDS[m.group(1)], m.group(2), f, body.count("\n", 0, m.start()) + 1))
+    return sorted(found, key=lambda t: (t[1], t[2], t[3]))
+
+
+def _message_fields(rr, name=None):
+    """Fields of .msg/.srv/.action files: [(field, type, relpath, line)]."""
+    import re
+    found = []
+    field = re.compile(r"^\s*([\w/\[\]<=]+)\s+([a-z]\w*)\s*(?:#.*)?$")
+    for ext in ("msg", "srv", "action"):
+        for p in Path(rr).rglob(f"*.{ext}"):
+            rel = str(p.relative_to(rr))
+            if rel.startswith((".worktrees", ".code-review-graph", "build/", "install/")):
+                continue
+            try:
+                lines = p.read_text(errors="ignore").splitlines()
+            except OSError:
+                continue
+            for i, line in enumerate(lines, 1):
+                m = field.match(line)
+                if m and (name is None or name in (m.group(2), p.stem)):
+                    found.append((m.group(2), m.group(1), rel, i))
+    return found
+
+
+def interfaces(name=None, repo_root=None):
+    """String-coupled ROS interfaces in the repo, or every use of one name."""
+    import shutil
+    import subprocess
+    rr = str(_find_graph_db(repo_root).parent.parent)
+    scan = _interface_scan(rr)
+    if scan is None:
+        return "Interface scan needs rg on PATH"
+    if not name:
+        if not scan:
+            return "No string-bound ROS interfaces found"
+        return "\n".join([f"# paths relative to {rr}"] + [f"{k:6} {n}  {f}:{ln}" for k, n, f, ln in scan])
+    key = name.strip("/")
+    out = [f"{k:6} {n}  {f}:{ln}" for k, n, f, ln in scan if n.strip("/") == key or n.strip("/").endswith("/" + key)]
+    covered = {tuple(r.rsplit("  ", 1)[-1].rsplit(":", 1)) for r in out}
+    out += [f"field  {t} {fld}  {f}:{ln}" for fld, t, f, ln in _message_fields(rr, name)]
+    rg = shutil.which("rg")
+    other = []
+    if rg:
+        cmd = [rg, "-n", "--no-heading", "-F", key, "--glob", "!.code-review-graph", "--glob", "!.worktrees"]
+        for ext in _IFACE_CONFIG_GLOBS:
+            cmd += ["--glob", f"*.{ext}"]
+        try:
+            raw = subprocess.run(cmd + ["."], cwd=rr, capture_output=True, text=True, timeout=20).stdout
+        except (subprocess.SubprocessError, OSError):
+            raw = ""
+        for line in raw.splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            path = parts[0][2:] if parts[0].startswith("./") else parts[0]
+            if (path, parts[1]) in covered:
+                continue
+            other.append(f"{path}:{parts[1]}  {parts[2].strip()[:90]}")
+    if other:
+        out.append(f"# other mentions of '{key}' in code, launch and config ({len(other)}):")
+        out.extend(other[:20])
+        if len(other) > 20:
+            out.append(f"# +{len(other) - 20} more: rg -nF '{key}'")
+    if not out:
+        return f"No interface or mention found for {name}"
+    return "\n".join([f"# paths relative to {rr}"] + out)
 
 
 def impact(symbol, repo_root=None):
@@ -744,35 +965,60 @@ def file_context_block(file_path, repo_root=None, max_symbols=12, risk_threshold
 
 def main():
     """CLI entry point."""
-    if len(sys.argv) < 2:
+    argv = sys.argv[1:]
+    if "--workspace" in argv:
+        # Cross-repo queries against a review's linked workspace (cairn.workspace).
+        i = argv.index("--workspace")
+        if i + 1 >= len(argv):
+            print(USAGE.strip())
+            sys.exit(1)
+        db, rest = argv[i + 1], argv[:i] + argv[i + 2:]
+        from cairn import workspace
+        cmd = {"--callers": "callers", "--uses": "uses", "--summary": "summary",
+               "--impact": "impact"}.get(rest[0] if rest else "--summary")
+        if not cmd:
+            print(USAGE.strip())
+            sys.exit(1)
+        sys.exit(workspace.main([cmd, db] + rest[1:]))
+    repo = None
+    if "--repo" in argv:
+        i = argv.index("--repo")
+        if i + 1 >= len(argv):
+            print(USAGE.strip())
+            sys.exit(1)
+        repo = argv[i + 1]
+        del argv[i:i + 2]
+    if not argv:
         print(USAGE.strip())
         sys.exit(1)
 
-    cmd = sys.argv[1]
-    symbol = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else None
+    cmd = argv[0]
+    symbol = " ".join(argv[1:]) if len(argv) > 1 else None
 
     try:
         if cmd == "--location" and symbol:
-            print(location(symbol))
+            print(location(symbol, repo))
         elif cmd == "--callers" and symbol:
-            print(callers(symbol))
+            print(callers(symbol, repo))
         elif cmd == "--callees" and symbol:
-            print(callees(symbol))
+            print(callees(symbol, repo))
         elif cmd == "--tests" and symbol:
-            print(tests(symbol))
+            print(tests(symbol, repo))
         elif cmd == "--summary":
-            print(summary())
+            print(summary(repo))
         elif cmd == "--knowledge" and symbol:
-            print(knowledge(symbol))
+            print(knowledge(symbol, repo))
         elif cmd == "--context-pack" and symbol:
-            print(context_pack(symbol))
+            print(context_pack(symbol, repo))
         elif cmd == "--impact" and symbol:
-            print(impact(symbol))
+            print(impact(symbol, repo))
+        elif cmd == "--interfaces":
+            print(interfaces(symbol, repo))
         elif cmd == "--orientation":
-            block = orientation_block()
+            block = orientation_block(repo)
             print(block if block else "No graph.db found — run: code-review-graph build")
         elif cmd == "--file-context" and symbol:
-            block = file_context_block(symbol)
+            block = file_context_block(symbol, repo)
             print(block if block else f"No graph data for file: {symbol}")
         else:
             print(USAGE.strip())

@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 from cairn import graph_fleet
@@ -86,3 +87,26 @@ def test_sweep_noop_without_crg(tmp_path):
     with patch.object(graph_fleet, "_resolve_crg", return_value=None):
         stats = graph_fleet.sweep([str(tmp_path)], verbose=False)
     assert stats == {"error": "crg-not-found"}
+
+
+def test_sweep_rebuilds_graphs_from_another_extractor_version(tmp_path, monkeypatch):
+    monkeypatch.delenv("CAIRN_GRAPH_WATCH", raising=False)
+    old = _mk_repo(tmp_path, "old")
+    cur = _mk_repo(tmp_path, "cur")
+    for repo, ver in ((old, "2.3.5"), (cur, "2.4.0")):
+        (Path(repo) / ".code-review-graph").mkdir(exist_ok=True)
+        (Path(repo) / ".code-review-graph" / graph_fleet.STAMP).write_text(ver + "\n")
+    calls = []
+
+    def run(c, a, timeout=600):
+        calls.append(a)
+        return (True, "code-review-graph 2.4.0") if a == ["--version"] else (True, "")
+
+    with patch.object(graph_fleet, "_resolve_crg", return_value="/fake/crg"), \
+         patch.object(graph_fleet, "_graph_db_present", return_value=True), \
+         patch.object(graph_fleet, "_run", side_effect=run):
+        stats = graph_fleet.sweep([str(tmp_path)], verbose=False)
+    assert stats["rebuilt"] == 1 and stats["updated"] == 1
+    built = [a for a in calls if a and a[0] == "build"]
+    assert len(built) == 1 and built[0][-1].endswith("old")
+    assert (Path(old) / ".code-review-graph" / graph_fleet.STAMP).read_text().strip() == "2.4.0"
