@@ -46,6 +46,22 @@ Commands:
 """
 
 
+_repaired = set()
+
+
+def _repair(db_path):
+    """Run the C/C++ repair pass once per graph per process. Incremental and
+    fail-soft: a graph the watch daemon has just updated is repaired here."""
+    if db_path in _repaired or os.environ.get("CAIRN_CFIX") == "0":
+        return
+    _repaired.add(db_path)
+    try:
+        from cairn import cfix
+        cfix.ensure(db_path)
+    except Exception as e:                      # never block a query on the repair
+        print(f"# warning: cfix skipped for {db_path}: {e}", file=sys.stderr)
+
+
 def _find_graph_db(repo_root=None):
     """Walk up from cwd to find .code-review-graph/graph.db."""
     start = Path(repo_root) if repo_root else Path.cwd()
@@ -53,6 +69,7 @@ def _find_graph_db(repo_root=None):
     while True:
         candidate = d / ".code-review-graph" / "graph.db"
         if candidate.exists():
+            _repair(candidate)
             return candidate
         parent = d.parent
         if parent == d:
@@ -894,7 +911,7 @@ def file_context_block(file_path, repo_root=None, max_symbols=12, risk_threshold
             return None
         nodes = conn.execute(
             "SELECT qualified_name, name, kind, line_start, line_end, params, return_type "
-            "FROM nodes WHERE file_path = ? AND kind IN ('Function','Class','method') "
+            "FROM nodes WHERE file_path = ? AND kind IN ('Function','Class','method','Variable','Type') "
             "AND is_test=0 ORDER BY line_start", (stored,)
         ).fetchall()
         if not nodes:

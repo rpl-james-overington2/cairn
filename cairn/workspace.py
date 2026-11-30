@@ -172,6 +172,11 @@ class Repo:
         self.funcs, self.classes, self.by_file = defaultdict(list), defaultdict(list), defaultdict(list)
         if not db.exists():
             return
+        try:                                    # C/C++ node repair, incremental
+            from cairn import cfix
+            cfix.ensure(db)
+        except Exception:
+            pass
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         for qn, name, kind, fp, ls, le, parent, params in con.execute(
                 "SELECT qualified_name, name, kind, file_path, line_start, line_end, parent_name,"

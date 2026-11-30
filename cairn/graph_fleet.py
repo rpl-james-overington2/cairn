@@ -147,6 +147,15 @@ def discover_repos(roots: Optional[list[str]] = None, max_depth: int = 2) -> lis
 STAMP = "CAIRN_CRG_VERSION"
 
 
+def _repair(repo: str) -> None:
+    """C/C++ node repair after a build or update (see cairn.cfix). Fail-soft."""
+    try:
+        from cairn import cfix
+        cfix.ensure(Path(repo) / ".code-review-graph" / "graph.db")
+    except Exception:
+        pass
+
+
 def _crg_version(crg: str) -> Optional[str]:
     """Installed extractor version, or None when it cannot be read."""
     ok, out = _run(crg, ["--version"], timeout=60)
@@ -238,6 +247,7 @@ def sweep(roots: Optional[list[str]] = None, *, build_missing: bool = True,
             if ok:
                 stats["built"] += 1
                 _stamp(repo, version)
+                _repair(repo)
                 if verbose:
                     print(f"built  {repo}")
             else:
@@ -250,6 +260,7 @@ def sweep(roots: Optional[list[str]] = None, *, build_missing: bool = True,
             if ok:
                 stats["rebuilt"] += 1
                 _stamp(repo, version)
+                _repair(repo)
                 if verbose:
                     print(f"rebuilt {repo} (extractor {_built_by(repo)})")
             else:
@@ -261,6 +272,7 @@ def sweep(roots: Optional[list[str]] = None, *, build_missing: bool = True,
             ok, _ = _run(crg, ["update", "--repo", repo], timeout=300)
             if ok:
                 stats["updated"] += 1
+                _repair(repo)
         if use_daemon:
             ok, _ = _run(crg, ["daemon", "add", repo, "--alias", os.path.basename(repo)], timeout=30)
             if ok:
