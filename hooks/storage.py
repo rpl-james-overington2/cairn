@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from types import ModuleType
@@ -632,6 +633,23 @@ def insert_memories(entries: list[dict[str, str]], session_id: Optional[str] = N
                     (files_json, source_turn if source_turn >= 0 else None, last_id[0])
                 )
                 log(f"Associated {len(entry_files)} files with {mem_type} {last_id[0]} (turn={source_turn}): {entry_files[:3]}")
+
+        # Link the memory to the code symbols it names (cairn.symbols). Evidence
+        # comes from the entry, else from the read log: a symbol whose lines
+        # this session read is "read", otherwise "named".
+        if entry.get("symbols"):
+            try:
+                from cairn import symbols, readlog
+                sym_row = conn.execute(
+                    "SELECT id FROM memories WHERE type = ? AND topic = ? ORDER BY updated_at DESC LIMIT 1",
+                    (mem_type, topic)).fetchone()
+                if sym_row:
+                    n_links = symbols.link_memory(
+                        conn, sym_row[0], entry["symbols"], entry.get("fact_kind"), entry.get("evidence"),
+                        cwd=os.getcwd(), read_spans=readlog.spans(session_id=session_id))
+                    log(f"Symbol links: {n_links}/{len(entry['symbols'])} for {mem_type} {sym_row[0]}")
+            except Exception as e:
+                log(f"Symbol link failed for {topic}: {e}")
 
         # Store correction trigger if present
         trigger_text: Optional[str] = entry.get("trigger")

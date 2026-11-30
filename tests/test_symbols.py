@@ -1,0 +1,144 @@
+"""Tests for symbol keys (cairn.symbols), the read log reader (cairn.readlog),
+the [cm] sym fields and the keyed --knowledge join."""
+import json
+import shutil
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from cairn import graph, readlog, symbols
+
+SRC = """#include "x.h"
+static int counter;
+
+static int bump(int by)
+{
+    counter += by;
+    return counter;
+}
+
+int api(void)
+{
+    return bump(1);
+}
+"""
+
+
+@pytest.fixture
+def repo(tmp_path):
+    crg = shutil.which("code-review-graph") or str(Path(__file__).parents[1] / ".venv/bin/code-review-graph")
+    if not Path(crg).exists():
+        pytest.skip("code-review-graph not installed")
+    r = tmp_path / "demo-repo"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "a.c").write_text(SRC)
+    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    subprocess.run(["git", "-C", str(r), "remote", "add", "origin", "git@example.com:org/demo-repo.git"], check=True)
+    subprocess.run(["git", "-C", str(r), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(r), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], check=True)
+    out = subprocess.run([crg, "build", "--repo", str(r)], capture_output=True, text=True, timeout=300)
+    if out.returncode or not (r / ".code-review-graph" / "graph.db").exists():
+        pytest.skip("code-review-graph build failed")
+    symbols.repo_root.cache_clear(); symbols.repo_name.cache_clear(); symbols.find_repo.cache_clear()
+    return r
+
+
+@pytest.fixture
+def cairn_db(tmp_path, monkeypatch):
+    db = tmp_path / "cairn.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, type TEXT, topic TEXT, content TEXT, "
+                "updated_at TEXT, associated_files TEXT, deleted_at TEXT, archived_reason TEXT)")
+    con.commit(); con.close()
+    monkeypatch.setattr(graph, "_cairn_db_path", lambda: str(db))
+    return db
+
+
+def _add_memory(db, mid, content, topic="t"):
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO memories (id, type, topic, content, updated_at) VALUES (?, 'fact', ?, ?, '2026-12-01')",
+                (mid, topic, content))
+    con.commit()
+    return con
+
+
+# Verifies: a name ref resolves to the graph span, the repo by origin name and
+# a body hash; a line ref resolves to the smallest enclosing symbol; a
+# file-scope variable (added by cfix) resolves.
+def test_resolve_forms(repo):
+    k = symbols.resolve("src/a.c::bump", cwd=str(repo))
+    assert (k["repo"], k["file"], k["symbol"], k["line_start"], k["line_end"]) == ("demo-repo", "src/a.c", "bump", 4, 8)
+    assert k["body_hash"] and k["commit"]
+    assert symbols.resolve("src/a.c:12", cwd=str(repo))["symbol"] == "api"
+    assert symbols.resolve("src/a.c::counter", cwd=str(repo))["kind"] == "Variable"
+    assert symbols.resolve("demo-repo:src/a.c::api", cwd=str(repo))["line_start"] == 10
+    assert symbols.resolve("src/a.c::nope", cwd=str(repo)) is None
+
+
+# Verifies: whitespace-only changes keep the hash; a body change alters it.
+def test_body_hash_ignores_formatting(tmp_path):
+    p = tmp_path / "f.c"
+    p.write_text("int f(void)\n{\n    return 1;\n}\n")
+    h = symbols.body_hash(str(p), 1, 4)
+    p.write_text("int  f(void)\n{\n\n        return 1;\n}\n")
+    assert symbols.body_hash(str(p), 1, 5) == h
+    p.write_text("int f(void)\n{\n    return 2;\n}\n")
+    assert symbols.body_hash(str(p), 1, 4) != h
+
+
+# Verifies: evidence is "read" when a logged read overlaps the symbol and
+# "named" otherwise; an explicit evidence value wins; links report "changed"
+# once the body differs from the linked hash.
+def test_link_evidence_and_staleness(repo, cairn_db):
+    con = _add_memory(cairn_db, 1, "bump mutates counter without a lock")
+    path = str(repo / "src" / "a.c")
+    assert symbols.link_memory(con, 1, ["src/a.c::bump"], "sync", cwd=str(repo), read_spans=[(path, 5, 6)]) == 1
+    con.execute("INSERT INTO memories (id, type, topic, content, updated_at) "
+                "VALUES (2, 'fact', 't', 'api returns bump(1)', '2026-12-01')")
+    symbols.link_memory(con, 2, "src/a.c::api", cwd=str(repo))
+    symbols.link_memory(con, 2, "src/a.c::counter", evidence="ran", cwd=str(repo))
+    con.commit()
+    ev = {(r[0], r[1]): r[2] for r in con.execute("SELECT memory_id, symbol, evidence FROM symbol_links")}
+    assert ev == {(1, "bump"): "read", (2, "api"): "named", (2, "counter"): "ran"}
+
+    cur = symbols.resolve("src/a.c::bump", cwd=str(repo))
+    assert symbols.links_for(con, "bump", current=cur)[0]["status"] == "current"
+    (repo / "src" / "a.c").write_text(SRC.replace("counter += by;", "counter += 2 * by;"))
+    cur = symbols.resolve("src/a.c::bump", cwd=str(repo))
+    assert symbols.links_for(con, "bump", current=cur)[0]["status"] == "changed"
+
+
+# Verifies: --knowledge lists keyed facts with their kind and status ahead of
+# name-only mentions, and labels mentions as unkeyed.
+def test_knowledge_keyed_before_mentions(repo, cairn_db):
+    con = _add_memory(cairn_db, 1, "bump mutates counter without a lock")
+    symbols.link_memory(con, 1, ["src/a.c::bump"], "sync", cwd=str(repo))
+    con.commit(); con.close()
+    out = graph.knowledge("bump", str(repo))
+    assert out.splitlines()[0] == "facts:"
+    assert "[1] [sync] fact/t" in out and "CHANGED" not in out
+
+
+# Verifies: the read log reader returns spans for a session within the window.
+def test_readlog_spans(tmp_path, monkeypatch):
+    monkeypatch.setattr(readlog, "LOG_DIR", tmp_path)
+    now = time.time()
+    (tmp_path / time.strftime("%Y-%m-%d.jsonl", time.localtime(now))).write_text(
+        json.dumps({"ts": now, "session": "s1", "path": "/a.c", "ls": 1, "le": 9}) + "\n" +
+        json.dumps({"ts": now, "session": "s2", "path": "/b.c", "ls": 3, "le": 4}) + "\n")
+    assert readlog.spans(session_id="s1") == [("/a.c", 1, 9)]
+    assert len(readlog.spans()) == 2
+
+
+# Verifies: the [cm] parser carries sym, sk and ev through to the entry.
+def test_parser_sym_fields():
+    import sys
+    sys.path.insert(0, str(Path(__file__).parents[1]))
+    from hooks.parser import parse_memory_block
+    text = ("answer\n\n[cm]: # '" + json.dumps({"e": [{"t": "fact", "to": "x", "c": "y",
+            "sym": ["src/a.c::bump"], "sk": "sync", "ev": "read"}], "ok": True, "ctx": "s", "kw": ["k"]}) + "'")
+    e = parse_memory_block(text).entries[0]
+    assert (e["symbols"], e["fact_kind"], e["evidence"]) == (["src/a.c::bump"], "sync", "read")

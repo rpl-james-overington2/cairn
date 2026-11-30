@@ -396,7 +396,12 @@ def _cairn_db_path():
 
 
 def knowledge(symbol, repo_root=None):
-    """Join graph data with cairn memories."""
+    """Join graph data with cairn memories.
+
+    Keyed links first (cairn.symbols: memories written with a "sym" ref, typed
+    facts grouped by kind), each marked current or changed against the
+    symbol's body now. Then memories that only mention the name or its file,
+    labelled as such: a mention is a lead, not knowledge about this symbol."""
     db_path = _find_graph_db(repo_root)
     conn = sqlite3.connect(str(db_path)); conn.execute("PRAGMA busy_timeout=3000")
     matches = _resolve_symbol(conn, symbol)
@@ -410,9 +415,44 @@ def knowledge(symbol, repo_root=None):
         return f"Cairn DB not found at {cairn_path}"
 
     cconn = sqlite3.connect(cairn_path); cconn.execute("PRAGMA busy_timeout=3000")
-    results = []
     seen_ids = set()
+    lines = []
 
+    # Keyed: compare each link's body hash with the symbol's body now.
+    try:
+        from cairn import symbols as _sym
+        bare = symbol.split("::")[-1].split("(")[0]
+        current = {}
+        for qn, kind, fp, ls, le in matches:
+            key = _sym.resolve(f"{fp}::{bare}")
+            if key:
+                current[(key["repo"], key["file"])] = key
+        links = _sym.links_for(cconn, bare)
+        for d in links:
+            cur = current.get((d["repo"], d["file"]))
+            if cur:
+                d["status"] = "current" if cur["body_hash"] == d["body_hash"] else "changed"
+        facts = [d for d in links if d["fact_kind"]]
+        notes = [d for d in links if not d["fact_kind"]]
+        for title, group in (("facts", facts), ("linked", notes)):
+            if not group:
+                continue
+            lines.append(f"{title}:")
+            for d in group:
+                if d["memory_id"] in seen_ids:
+                    continue
+                seen_ids.add(d["memory_id"])
+                tag = f"[{d['fact_kind']}] " if d["fact_kind"] else ""
+                stale = "" if d["status"] == "current" else (
+                    "  (CHANGED since: body differs, re-check)" if d["status"] == "changed" else "  (unchecked)")
+                arch = "  (archived)" if d["archived"] else ""
+                lines.append(f"  [{d['memory_id']}] {tag}{d['type']}/{d['topic']} "
+                             f"({str(d['created_at'])[:10]}, {d['evidence']}){stale}{arch}: "
+                             f"{_preview(d['content'])}")
+    except Exception as e:                      # keyed links are additive; never block
+        lines.append(f"# keyed links unavailable: {e}")
+
+    mentions = []
     # Search by associated_files containing file paths
     for fp in file_paths:
         rows = cconn.execute(
@@ -424,7 +464,7 @@ def knowledge(symbol, repo_root=None):
         for r in rows:
             if r[0] not in seen_ids:
                 seen_ids.add(r[0])
-                results.append(r)
+                mentions.append(r)
 
     # FTS search on symbol name
     try:
@@ -443,20 +483,23 @@ def knowledge(symbol, repo_root=None):
         for r in fts_rows:
             if r[0] not in seen_ids:
                 seen_ids.add(r[0])
-                results.append(r)
+                mentions.append(r)
     except sqlite3.OperationalError:
         pass  # FTS table may not exist
 
     cconn.close()
-    if not results:
+    if mentions:
+        lines.append("mentions (name or file only, not keyed to this symbol):")
+        for mid, mtype, topic, content, updated in mentions:
+            date = updated[:10] if updated and len(updated) >= 10 else str(updated)
+            lines.append(f"  [{mid}] {mtype}/{topic} ({date}): {_preview(content)}")
+    if not lines:
         return f"No cairn memories found for {symbol}"
-
-    lines = []
-    for mid, mtype, topic, content, updated in results:
-        preview = content[:120] + "..." if len(content) > 120 else content
-        date = updated[:10] if updated and len(updated) >= 10 else str(updated)
-        lines.append(f"  [{mid}] {mtype}/{topic} ({date}): {preview}")
     return "\n".join(lines)
+
+
+def _preview(content, n=120):
+    return content[:n] + "..." if len(content) > n else content
 
 
 def context_pack(symbol, repo_root=None):

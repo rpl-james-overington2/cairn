@@ -258,6 +258,16 @@ def _parse_linkdef(text: str) -> Optional[ParseResult]:
             trigger = _g(e, "tr", "trigger")
             if trigger:
                 entry["trigger"] = str(trigger)
+            # Symbol links: refs to the code the entry is about (cairn.symbols)
+            sym = _g(e, "sym", "symbols")
+            if sym:
+                entry["symbols"] = [str(s) for s in sym] if isinstance(sym, list) else [str(sym)]
+                sk = _g(e, "sk", "fact_kind")
+                if sk:
+                    entry["fact_kind"] = str(sk)
+                ev = _g(e, "ev", "evidence")
+                if ev:
+                    entry["evidence"] = str(ev)
             depth = _g(e, "d", "depth")
             if depth is not None:
                 try:
