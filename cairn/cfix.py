@@ -19,6 +19,13 @@ before every query. Added nodes carry `"cairn_cfix"` in `extra`; the kinds it
 adds are `Variable` and `Type` alongside code-review-graph's own.
 
     python -m cairn.cfix DB_OR_REPO [--force]
+    python -m cairn.cfix audit DB_OR_REPO [--sample N] [--reason R]
+    python -m cairn.cfix restore DB_OR_REPO ID
+
+Nothing code-review-graph wrote is deleted outright: a removed node and its
+edges go to cairn_cfix_removed with the reason and the source line, so `audit`
+can show a sample for a person to check and `restore` can put one back. A
+restored node is recorded in cairn_cfix_keep and left alone from then on.
 """
 from __future__ import annotations
 
@@ -30,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-VERSION = "1"
+VERSION = "3"
 C_LANGS = ("c", "cpp")
 
 # Macros that define a function: the first argument is the function's name.
@@ -198,7 +205,7 @@ def _split_top(s: str, sep: str = ",") -> list[str]:
 
 def _classify(s: str, ls: int, le: int):
     if s.startswith(("__typedef_block__", "typedef", "using ", "template", "static_assert",
-                     "friend", "return", "goto", "case ", "default")):
+                     "friend", "return", "goto", "case ", "default", "namespace ")):
         return []
     if re.match(r"^(struct|class|union|enum)\s+[\w:]+\s*$", s):
         return []                       # forward declaration of a type
@@ -248,7 +255,32 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("CREATE TABLE IF NOT EXISTS cairn_cfix (file_path TEXT PRIMARY KEY, "
                  "file_hash TEXT, version TEXT, fixed_at REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS cairn_cfix_removed (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                 "file_path TEXT, line INTEGER, kind TEXT, name TEXT, qualified_name TEXT, reason TEXT, "
+                 "source_line TEXT, node_json TEXT, edges_json TEXT, version TEXT, removed_at REAL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cairn_cfix_removed_file ON cairn_cfix_removed(file_path)")
+    conn.execute("CREATE TABLE IF NOT EXISTS cairn_cfix_keep (qualified_name TEXT PRIMARY KEY, kept_at REAL)")
     return conn
+
+
+def _archive(conn, nid: int, reason: str, source_line: str, edges: bool = True) -> None:
+    """Copy a node (and, if edges, every edge naming it) to cairn_cfix_removed."""
+    cur = conn.execute("SELECT * FROM nodes WHERE id = ?", (nid,))
+    cols = [c[0] for c in cur.description]
+    row = cur.fetchone()
+    if not row:
+        return
+    node = dict(zip(cols, row))
+    ed = []
+    if edges:
+        ecur = conn.execute("SELECT * FROM edges WHERE source_qualified = ? OR target_qualified = ?",
+                            (node["qualified_name"], node["qualified_name"]))
+        ecols = [c[0] for c in ecur.description]
+        ed = [dict(zip(ecols, r)) for r in ecur.fetchall()]
+    conn.execute("INSERT INTO cairn_cfix_removed (file_path, line, kind, name, qualified_name, reason, "
+                 "source_line, node_json, edges_json, version, removed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 (node["file_path"], node["line_start"], node["kind"], node["name"], node["qualified_name"],
+                  reason, source_line[:300], json.dumps(node), json.dumps(ed), VERSION, time.time()))
 
 
 def _repoint(conn, old: str, new: str) -> None:
@@ -256,9 +288,21 @@ def _repoint(conn, old: str, new: str) -> None:
     conn.execute("UPDATE edges SET target_qualified = ? WHERE target_qualified = ?", (new, old))
 
 
-def _drop(conn, nid: int, qn: str) -> None:
+def _drop(conn, nid: int, qn: str, reason: str = "", source_line: str = "") -> None:
+    _archive(conn, nid, reason, source_line)
     conn.execute("DELETE FROM nodes WHERE id = ?", (nid,))
     conn.execute("DELETE FROM edges WHERE source_qualified = ? OR target_qualified = ?", (qn, qn))
+
+
+def _sig(qn: str) -> Optional[str]:
+    """Parameter types from a qualified name (crg writes them in), whitespace
+    and a trailing disambiguator removed; None when the name carries none."""
+    qn = re.sub(r":S[0-9a-f]+(:\d+)?$|:cfix\d+$", "", qn)
+    i = qn.rfind("::")
+    tail = qn[i + 2:] if i >= 0 else qn
+    if "(" not in tail:
+        return None
+    return re.sub(r"\s+", "", tail[tail.index("("):])
 
 
 def _unique_qn(conn, qn: str) -> str:
@@ -284,9 +328,14 @@ def fix_file(conn, file_path: str, file_hash: Optional[str], language: str) -> d
     conn.execute("DELETE FROM nodes WHERE file_path = ? AND extra LIKE '%cairn_cfix%' AND kind IN ('Variable')",
                  (file_path,))
     conn.execute("DELETE FROM nodes WHERE file_path = ? AND extra LIKE '%\"cairn_cfix\": \"decl\"%'", (file_path,))
+    # The archive describes the rows code-review-graph wrote for the previous
+    # version of this file; it re-parsed the file, so those rows are gone.
+    conn.execute("DELETE FROM cairn_cfix_removed WHERE file_path = ?", (file_path,))
+    keep = {r[0] for r in conn.execute("SELECT qualified_name FROM cairn_cfix_keep")}
 
-    rows = conn.execute("SELECT id, kind, name, qualified_name, line_start, line_end, params FROM nodes "
-                        "WHERE file_path = ? AND kind != 'File'", (file_path,)).fetchall()
+    rows = [r for r in conn.execute("SELECT id, kind, name, qualified_name, line_start, line_end, params "
+                                    "FROM nodes WHERE file_path = ? AND kind != 'File'", (file_path,)).fetchall()
+            if r[3] not in keep]
     funcs = [r for r in rows if r[1] in ("Function", "Test") and (r[5] or 0) > (r[4] or 0)]
 
     # 1. Class nodes that are not definitions
@@ -302,7 +351,7 @@ def fix_file(conn, file_path: str, file_hash: Optional[str], language: str) -> d
                          (" ".join(line_at(ls).split())[:160], nid))
             stats["typed"] += 1
             continue
-        _drop(conn, nid, qn)
+        _drop(conn, nid, qn, "phantom: not a definition", line_at(ls))
         stats["phantom"] += 1
 
     # 2. ALL-CAPS "functions" nested in a function body are macro statements
@@ -313,7 +362,7 @@ def fix_file(conn, file_path: str, file_hash: Optional[str], language: str) -> d
         if encl:
             outer = min(encl, key=lambda f: f[5] - f[4])
             conn.execute("UPDATE edges SET source_qualified = ? WHERE source_qualified = ?", (outer[3], qn))
-            _drop(conn, nid, qn)
+            _drop(conn, nid, qn, f"macro statement inside {outer[2]}", line_at(ls))
             stats["loops"] += 1
 
     # 3. functions recorded under a definition macro's name
@@ -332,8 +381,9 @@ def fix_file(conn, file_path: str, file_hash: Optional[str], language: str) -> d
         stats["renamed"] += 1
 
     # 4. forward declarations alongside a definition of the same name
-    rows = conn.execute("SELECT id, kind, name, qualified_name, line_start, line_end FROM nodes "
-                        "WHERE file_path = ? AND kind = 'Function'", (file_path,)).fetchall()
+    rows = [r for r in conn.execute("SELECT id, kind, name, qualified_name, line_start, line_end FROM nodes "
+                                    "WHERE file_path = ? AND kind = 'Function'", (file_path,)).fetchall()
+            if r[3] not in keep]
     by_name: dict[str, list] = {}
     for r in rows:
         by_name.setdefault(r[2], []).append(r)
@@ -343,7 +393,17 @@ def fix_file(conn, file_path: str, file_hash: Optional[str], language: str) -> d
         if not defs:
             continue
         for d in decls:
-            _repoint(conn, d[3], defs[0][3])
+            if language != "c":
+                # C++ overloads share a name: merge only into a definition with
+                # the same parameter types, never one that merely shares the name.
+                same = [f for f in defs if _sig(f[3]) is not None and _sig(f[3]) == _sig(d[3])]
+                if not same:
+                    continue
+                defs_for = same
+            else:
+                defs_for = defs
+            _archive(conn, d[0], f"declaration of {defs_for[0][3].split('::')[-1]}", line_at(d[4]), edges=False)
+            _repoint(conn, d[3], defs_for[0][3])
             conn.execute("DELETE FROM nodes WHERE id = ?", (d[0],))
             stats["decls"] += 1
 
@@ -407,8 +467,72 @@ def ensure(db_path, force: bool = False, quiet: bool = True) -> dict:
     return total
 
 
+def _db(target) -> Path:
+    p = Path(target)
+    return p / ".code-review-graph" / "graph.db" if p.is_dir() else p
+
+
+def audit(target, sample: int = 50, reason: Optional[str] = None, seed: int = 0) -> list[tuple]:
+    """A random sample of removed nodes with their source lines, for a person
+    to check. Rows: (id, reason, file:line, kind, name, source line)."""
+    conn = _connect(_db(target))
+    try:
+        q = "SELECT id, reason, file_path, line, kind, name, source_line FROM cairn_cfix_removed"
+        args: list = []
+        if reason:
+            q += " WHERE reason LIKE ?"
+            args.append(f"{reason}%")
+        rows = conn.execute(q + " ORDER BY id", args).fetchall()
+    finally:
+        conn.close()
+    import random
+    random.Random(seed).shuffle(rows)
+    return rows[:sample]
+
+
+def restore(target, rid: int) -> str:
+    """Put a removed node and its edges back, and keep it from now on."""
+    conn = _connect(_db(target))
+    try:
+        row = conn.execute("SELECT node_json, edges_json, qualified_name FROM cairn_cfix_removed WHERE id = ?",
+                           (rid,)).fetchone()
+        if not row:
+            return f"no removed node {rid}"
+        node, edges, qn = json.loads(row[0]), json.loads(row[1] or "[]"), row[2]
+        if conn.execute("SELECT 1 FROM nodes WHERE qualified_name = ?", (qn,)).fetchone():
+            return f"{qn} is already present"
+        node.pop("id", None)
+        conn.execute(f"INSERT INTO nodes ({','.join(node)}) VALUES ({','.join('?' * len(node))})",
+                     list(node.values()))
+        for e in edges:
+            e.pop("id", None)
+            conn.execute(f"INSERT INTO edges ({','.join(e)}) VALUES ({','.join('?' * len(e))})", list(e.values()))
+        conn.execute("INSERT OR REPLACE INTO cairn_cfix_keep VALUES (?, ?)", (qn, time.time()))
+        conn.execute("DELETE FROM cairn_cfix_removed WHERE id = ?", (rid,))
+        conn.commit()
+        return f"restored {qn} with {len(edges)} edge(s); kept from now on"
+    finally:
+        conn.close()
+
+
 def main(argv=None) -> int:
     import argparse
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "audit":
+        ap = argparse.ArgumentParser(prog="cfix audit", description="sample removed nodes with their source")
+        ap.add_argument("target"); ap.add_argument("--sample", type=int, default=50)
+        ap.add_argument("--reason", help="prefix: phantom | macro | declaration")
+        ap.add_argument("--seed", type=int, default=0)
+        a = ap.parse_args(argv[1:])
+        for rid, reason, fp, line, kind, name, src in audit(a.target, a.sample, a.reason, a.seed):
+            print(f"{rid:7} {reason[:34]:34} {kind:8} {name[:28]:28} {Path(fp).name}:{line}  | {' '.join(src.split())[:90]}")
+        return 0
+    if argv and argv[0] == "restore":
+        ap = argparse.ArgumentParser(prog="cfix restore")
+        ap.add_argument("target"); ap.add_argument("id", type=int)
+        a = ap.parse_args(argv[1:])
+        print(restore(a.target, a.id))
+        return 0
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("target", help="graph.db or a repo/worktree root")
     ap.add_argument("--force", action="store_true", help="repair every C/C++ file, not only changed ones")
