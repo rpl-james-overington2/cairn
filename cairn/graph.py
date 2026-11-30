@@ -46,6 +46,10 @@ Commands:
 """
 
 
+def _isolated():
+    return os.environ.get("CAIRN_ISOLATED") == "1"
+
+
 _repaired = set()
 
 
@@ -562,8 +566,10 @@ def context_pack(symbol, repo_root=None):
 
     conn.close()
 
-    # Cairn memories
-    km = knowledge(symbol, repo_root)
+    # Cairn memories. Left out under CAIRN_ISOLATED=1: a review verifier must
+    # judge a finding from the code, not from earlier findings and facts keyed
+    # to the same symbol.
+    km = None if _isolated() else knowledge(symbol, repo_root)
     if km and not km.startswith("No cairn") and not km.startswith("Cairn DB"):
         parts.append("Memories:")
         parts.append(km)
@@ -1067,6 +1073,9 @@ def main():
         elif cmd == "--summary":
             print(summary(repo))
         elif cmd == "--knowledge" and symbol:
+            if _isolated():
+                print("--knowledge is disabled under CAIRN_ISOLATED=1 (independent verification): judge from the code")
+                sys.exit(2)
             print(knowledge(symbol, repo))
         elif cmd == "--context-pack" and symbol:
             print(context_pack(symbol, repo))

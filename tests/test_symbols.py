@@ -142,3 +142,14 @@ def test_parser_sym_fields():
             "sym": ["src/a.c::bump"], "sk": "sync", "ev": "read"}], "ok": True, "ctx": "s", "kw": ["k"]}) + "'")
     e = parse_memory_block(text).entries[0]
     assert (e["symbols"], e["fact_kind"], e["evidence"]) == (["src/a.c::bump"], "sync", "read")
+
+
+# Verifies: under CAIRN_ISOLATED=1 (review verifiers) --context-pack carries no
+# memories, so keyed findings and facts cannot anchor an independent check.
+def test_context_pack_isolated_has_no_memories(repo, cairn_db, monkeypatch):
+    con = _add_memory(cairn_db, 1, "bump mutates counter without a lock")
+    symbols.link_memory(con, 1, ["src/a.c::bump"], "sync", cwd=str(repo))
+    con.commit(); con.close()
+    assert "Memories:" in graph.context_pack("bump", str(repo))
+    monkeypatch.setenv("CAIRN_ISOLATED", "1")
+    assert "Memories:" not in graph.context_pack("bump", str(repo))
