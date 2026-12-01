@@ -164,3 +164,24 @@ def test_repo_ref_falls_back_to_worktree(repo, tmp_path, monkeypatch):
     (wt / "src" / "new.c").write_text("int fresh(void)\n{\n    return 3;\n}\n")
     k = symbols.resolve("demo-repo:src/new.c::fresh", cwd="/")
     assert k and k["symbol"] == "fresh" and k["path"].startswith(str(wt))
+
+
+# Verifies: a key carries the overload's signature, and resolving with it picks
+# that overload rather than whichever one shares the name.
+def test_overload_resolved_by_qualified(tmp_path):
+    crg = shutil.which("code-review-graph") or str(Path(__file__).parents[1] / ".venv/bin/code-review-graph")
+    if not Path(crg).exists():
+        pytest.skip("code-review-graph not installed")
+    r = tmp_path / "ov"
+    (r / "src").mkdir(parents=True)
+    (r / "src" / "v.hpp").write_text(
+        "struct V\n{\n    int& at(int i)\n    {\n        return d[i];\n    }\n"
+        "    const int& at(int i) const\n    {\n        return d[i + 0];\n    }\n    int d[4];\n};\n")
+    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    subprocess.run([crg, "build", "--repo", str(r)], capture_output=True, timeout=300)
+    symbols.repo_root.cache_clear()
+    const = symbols.resolve("src/v.hpp:9", cwd=str(r))
+    assert const and "const" in const["qualified"] and const["line_start"] == 7
+    again = symbols.resolve("src/v.hpp::at", cwd=str(r), qual=const["qualified"])
+    assert again["line_start"] == 7 and again["body_hash"] == const["body_hash"]
+    assert symbols.resolve("src/v.hpp::at", cwd=str(r), qual="V.at(long)") is None

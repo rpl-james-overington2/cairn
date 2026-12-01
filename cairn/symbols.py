@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS symbol_links (
     commit_sha  TEXT,
     fact_kind   TEXT,
     evidence    TEXT,
+    qualified   TEXT,
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (memory_id, repo, file, symbol)
 );
@@ -58,6 +59,19 @@ CREATE INDEX IF NOT EXISTS idx_symbol_links_file ON symbol_links(repo, file);
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    if "qualified" not in {r[1] for r in conn.execute("PRAGMA table_info(symbol_links)")}:
+        conn.execute("ALTER TABLE symbol_links ADD COLUMN qualified TEXT")
+
+
+def _qual(qn: Optional[str]) -> Optional[str]:
+    """The overload-specific part of a graph qualified name: everything after
+    the file path, signature included, disambiguator and whitespace removed
+    (`Vector.at(size_type) const`). None for a span found by scanning."""
+    if not qn:
+        return None
+    tail = qn.split("::", 1)[1] if "::" in qn else qn
+    tail = re.sub(r":S[0-9a-f]+(:\d+)?$|:cfix\d+$", "", tail)
+    return re.sub(r"\s+", "", tail)
 
 
 # --- repo identity -----------------------------------------------------------
@@ -181,8 +195,9 @@ def _scan_span(abs_path: str, name: str):
     return None
 
 
-def resolve(ref: str, cwd: Optional[str] = None) -> Optional[dict]:
-    """Key for a ref (see module doc). None when the file or symbol is not found."""
+def resolve(ref: str, cwd: Optional[str] = None, qual: Optional[str] = None) -> Optional[dict]:
+    """Key for a ref (see module doc). None when the file or symbol is not found.
+    qual (a key's "qualified") picks one overload when several share the name."""
     cwd = cwd or os.getcwd()
     repo = None
     m = re.match(r"^([\w.\-]+):(?!:)(.+)$", ref)
@@ -220,6 +235,11 @@ def resolve(ref: str, cwd: Optional[str] = None) -> Optional[dict]:
     hit = None
     if name:
         cands = [n for n in nodes if n[0] == name or n[0].split("::")[-1] == name]
+        if qual and cands:
+            exact = [n for n in cands if _qual(n[4]) == qual]
+            if not exact:
+                return None                 # that overload is gone
+            cands = exact
         if cands:
             hit = max(cands, key=lambda n: ((n[3] or 0) - (n[2] or 0), n[1] != "Class"))
         else:
@@ -235,7 +255,7 @@ def resolve(ref: str, cwd: Optional[str] = None) -> Optional[dict]:
     nm, kind, ls, le = hit[0], hit[1], hit[2] or 1, hit[3] or hit[2] or 1
     return dict(repo=repo_name(root), file=rel, symbol=nm, kind=kind, line_start=ls,
                 line_end=le, body_hash=body_hash(abs_path, ls, le), commit=head_commit(root),
-                path=abs_path)
+                path=abs_path, qualified=_qual(hit[4]))
 
 
 # --- links -------------------------------------------------------------------
@@ -264,9 +284,9 @@ def link_memory(conn: sqlite3.Connection, memory_id: int, refs, fact_kind: Optio
                     break
         conn.execute(
             "INSERT OR REPLACE INTO symbol_links (memory_id, repo, file, symbol, kind, line_start, "
-            "line_end, body_hash, commit_sha, fact_kind, evidence) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "line_end, body_hash, commit_sha, fact_kind, evidence, qualified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (memory_id, key["repo"], key["file"], key["symbol"], key["kind"], key["line_start"],
-             key["line_end"], key["body_hash"], key["commit"], fk, ev))
+             key["line_end"], key["body_hash"], key["commit"], fk, ev, key.get("qualified")))
         n += 1
     return n
 
@@ -278,7 +298,7 @@ def links_for(conn: sqlite3.Connection, symbol: str, repo: Optional[str] = None,
     'unchecked' (no current key to compare)."""
     ensure_schema(conn)
     sql = ("SELECT l.memory_id, l.repo, l.file, l.symbol, l.body_hash, l.commit_sha, l.fact_kind, "
-           "l.evidence, l.created_at, m.type, m.topic, m.content, m.archived_reason "
+           "l.evidence, l.created_at, m.type, m.topic, m.content, m.archived_reason, l.qualified "
            "FROM symbol_links l JOIN memories m ON m.id = l.memory_id "
            "WHERE l.symbol = ? AND m.deleted_at IS NULL")
     args = [symbol]
@@ -288,7 +308,7 @@ def links_for(conn: sqlite3.Connection, symbol: str, repo: Optional[str] = None,
     out = []
     for r in conn.execute(sql + " ORDER BY l.created_at DESC", args).fetchall():
         d = dict(zip(("memory_id", "repo", "file", "symbol", "body_hash", "commit", "fact_kind",
-                      "evidence", "created_at", "type", "topic", "content", "archived"), r))
+                      "evidence", "created_at", "type", "topic", "content", "archived", "qualified"), r))
         if current and current.get("file") == d["file"] and current.get("repo") == d["repo"]:
             d["status"] = "current" if current.get("body_hash") == d["body_hash"] else "changed"
         else:
@@ -307,10 +327,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Symbol keys and symbol-linked knowledge")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("resolve"); r.add_argument("ref"); r.add_argument("--cwd")
+    r.add_argument("--qual", help="a key's 'qualified' value, to pick one overload")
     l = sub.add_parser("links"); l.add_argument("symbol"); l.add_argument("--repo")
     a = ap.parse_args(argv)
     if a.cmd == "resolve":
-        key = resolve(a.ref, a.cwd)
+        key = resolve(a.ref, a.cwd, a.qual)
         if not key:
             print(json.dumps({"error": f"not resolved: {a.ref}"}))
             return 1

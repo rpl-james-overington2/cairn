@@ -434,6 +434,10 @@ def knowledge(symbol, repo_root=None):
         links = _sym.links_for(cconn, bare)
         for d in links:
             cur = current.get((d["repo"], d["file"]))
+            if cur and d.get("qualified") and cur.get("qualified") != d["qualified"]:
+                # another overload of the same name: resolve the linked one
+                cur = _sym.resolve(f"{cur['path']}::{bare}", qual=d["qualified"])
+                d["status"] = "changed" if not cur else None
             if cur:
                 d["status"] = "current" if cur["body_hash"] == d["body_hash"] else "changed"
         facts = [d for d in links if d["fact_kind"]]
