@@ -59,8 +59,113 @@ CREATE INDEX IF NOT EXISTS idx_symbol_links_file ON symbol_links(repo, file);
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
-    if "qualified" not in {r[1] for r in conn.execute("PRAGMA table_info(symbol_links)")}:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(symbol_links)")}
+    if "qualified" not in cols:
         conn.execute("ALTER TABLE symbol_links ADD COLUMN qualified TEXT")
+    if "deps" not in cols:
+        conn.execute("ALTER TABLE symbol_links ADD COLUMN deps TEXT")
+
+
+# --- configuration a fact depends on ------------------------------------------
+
+_CONFIG_NAMES = re.compile(r"(opts?|conf(ig)?|board|settings)[\w-]*\.h$|^opt\.h$", re.I)
+_SKIP_DIRS = {".git", ".worktrees", "build", "install", "log", ".code-review-graph", "node_modules", "test",
+              "tests", "unittesting", "demos", "testhal", "doc", "docs"}
+
+
+def config_root(path: str) -> Optional[str]:
+    """The outermost checkout containing path: a consumer's own config headers
+    shadow a library's, so a library fact is judged in the superproject."""
+    root = repo_root(path)
+    while root:
+        sup = _git(root, "rev-parse", "--show-superproject-working-tree")
+        if not sup:
+            return root
+        root = sup
+    return None
+
+
+@lru_cache(maxsize=64)
+def _config_defs(root: str) -> dict:
+    """{MACRO: [(path, value, guarded)]} from config-like headers under root.
+    guarded: the define sits inside #ifndef MACRO (a default a project may
+    override). A definition scan, not a compile: it can miss values built by
+    include order or -D flags, and says so through 'unresolved'."""
+    defs: dict = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for fn in filenames:
+            if not _CONFIG_NAMES.search(fn):
+                continue
+            fp = os.path.join(dirpath, fn)
+            try:
+                text = Path(fp).read_text(errors="replace")
+            except OSError:
+                continue
+            guard = []
+            for line in text.splitlines():
+                t = line.strip()
+                m = re.match(r"#\s*if(n?)def\s+(\w+)", t)
+                if m:
+                    guard.append(m.group(2) if m.group(1) else None)
+                    continue
+                m = re.match(r"#\s*if\s+!\s*defined\s*\(?\s*(\w+)", t)   # lwIP opt.h style default
+                if m:
+                    guard.append(m.group(1))
+                    continue
+                if re.match(r"#\s*if\b", t):
+                    guard.append(None)
+                    continue
+                if re.match(r"#\s*endif\b", t) and guard:
+                    guard.pop()
+                    continue
+                m = re.match(r"#\s*define\s+(\w+)\s+(.*?)\s*(//.*|/\*.*)?$", t)
+                if m:
+                    defs.setdefault(m.group(1), []).append((fp, m.group(2).strip(), m.group(1) in guard))
+    # A project's config header shadows a library's of the same name (the
+    # project config dir comes first on the include path), so for each
+    # basename keep only the shallowest copies. A convention, not a compile.
+    depth = {}
+    for found in defs.values():
+        for fp, _v, _g in found:
+            b = os.path.basename(fp)
+            depth[b] = min(depth.get(b, 99), fp[len(root):].count(os.sep))
+    return {k: [f for f in v if f[0][len(root):].count(os.sep) == depth[os.path.basename(f[0])]]
+            for k, v in defs.items()}
+
+
+def check_deps(deps, path: str) -> list[tuple]:
+    """[(dep, status, detail)] for 'MACRO=value' dependencies, judged in the
+    configuration around path. status: holds, DIFFERS, default (only a guarded
+    default matches), unresolved."""
+    root = config_root(path)
+    out = []
+    if not root:
+        return [(d, "unresolved", "no checkout") for d in deps]
+    defs = _config_defs(root)
+    for d in deps:
+        name, _, want = d.partition("=")
+        name, want = name.strip(), want.strip()
+        found = defs.get(name, [])
+        hard = [f for f in found if not f[2]]
+        soft = [f for f in found if f[2]]
+        norm = lambda v: re.sub(r"\s+", "", v).strip("()")
+        if hard:
+            vals = {norm(f[1]) for f in hard}
+            where = "; ".join(f"{os.path.relpath(f[0], root)} = {f[1]}" for f in hard[:3])
+            if len(vals) > 1:
+                out.append((d, "AMBIGUOUS", f"set differently in several headers, depends on include order: {where}"))
+            elif norm(want) in vals:
+                out.append((d, "holds", where))
+            else:
+                out.append((d, "DIFFERS", where))
+        elif soft:
+            vals = {norm(f[1]) for f in soft}
+            out.append((d, "default" if norm(want) in vals else "DIFFERS",
+                        f"only a default: {os.path.relpath(soft[0][0], root)} = {soft[0][1]}"))
+        else:
+            out.append((d, "unresolved", f"no #define {name} under {root}"))
+    return out
 
 
 def _qual(qn: Optional[str]) -> Optional[str]:
@@ -262,7 +367,7 @@ def resolve(ref: str, cwd: Optional[str] = None, qual: Optional[str] = None) -> 
 
 def link_memory(conn: sqlite3.Connection, memory_id: int, refs, fact_kind: Optional[str] = None,
                 evidence: Optional[str] = None, cwd: Optional[str] = None,
-                read_spans=None) -> int:
+                read_spans=None, deps=None) -> int:
     """Attach a stored memory to each ref it names. Unresolvable refs are
     skipped. Evidence defaults to 'read' when read_spans (path, ls, le) cover
     the symbol, else 'named'."""
@@ -284,9 +389,10 @@ def link_memory(conn: sqlite3.Connection, memory_id: int, refs, fact_kind: Optio
                     break
         conn.execute(
             "INSERT OR REPLACE INTO symbol_links (memory_id, repo, file, symbol, kind, line_start, "
-            "line_end, body_hash, commit_sha, fact_kind, evidence, qualified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "line_end, body_hash, commit_sha, fact_kind, evidence, qualified, deps) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (memory_id, key["repo"], key["file"], key["symbol"], key["kind"], key["line_start"],
-             key["line_end"], key["body_hash"], key["commit"], fk, ev, key.get("qualified")))
+             key["line_end"], key["body_hash"], key["commit"], fk, ev, key.get("qualified"),
+             json.dumps(list(deps)) if deps else None))
         n += 1
     return n
 
@@ -298,7 +404,7 @@ def links_for(conn: sqlite3.Connection, symbol: str, repo: Optional[str] = None,
     'unchecked' (no current key to compare)."""
     ensure_schema(conn)
     sql = ("SELECT l.memory_id, l.repo, l.file, l.symbol, l.body_hash, l.commit_sha, l.fact_kind, "
-           "l.evidence, l.created_at, m.type, m.topic, m.content, m.archived_reason, l.qualified "
+           "l.evidence, l.created_at, m.type, m.topic, m.content, m.archived_reason, l.qualified, l.deps "
            "FROM symbol_links l JOIN memories m ON m.id = l.memory_id "
            "WHERE l.symbol = ? AND m.deleted_at IS NULL")
     args = [symbol]
@@ -308,7 +414,9 @@ def links_for(conn: sqlite3.Connection, symbol: str, repo: Optional[str] = None,
     out = []
     for r in conn.execute(sql + " ORDER BY l.created_at DESC", args).fetchall():
         d = dict(zip(("memory_id", "repo", "file", "symbol", "body_hash", "commit", "fact_kind",
-                      "evidence", "created_at", "type", "topic", "content", "archived", "qualified"), r))
+                      "evidence", "created_at", "type", "topic", "content", "archived", "qualified",
+                      "deps"), r))
+        d["deps"] = json.loads(d["deps"]) if d["deps"] else []
         if current and current.get("file") == d["file"] and current.get("repo") == d["repo"]:
             d["status"] = "current" if current.get("body_hash") == d["body_hash"] else "changed"
         else:
@@ -329,6 +437,8 @@ def main(argv=None) -> int:
     r = sub.add_parser("resolve"); r.add_argument("ref"); r.add_argument("--cwd")
     r.add_argument("--qual", help="a key's 'qualified' value, to pick one overload")
     l = sub.add_parser("links"); l.add_argument("symbol"); l.add_argument("--repo")
+    c = sub.add_parser("config", help="check MACRO=value dependencies in the configuration around a path")
+    c.add_argument("path"); c.add_argument("deps", nargs="+")
     a = ap.parse_args(argv)
     if a.cmd == "resolve":
         key = resolve(a.ref, a.cwd, a.qual)
@@ -336,6 +446,10 @@ def main(argv=None) -> int:
             print(json.dumps({"error": f"not resolved: {a.ref}"}))
             return 1
         print(json.dumps(key))
+        return 0
+    if a.cmd == "config":
+        for dep, status, detail in check_deps(a.deps, a.path):
+            print(f"{status:10} {dep:40} {detail}")
         return 0
     conn = sqlite3.connect(_cairn_db())
     for d in links_for(conn, a.symbol, a.repo):

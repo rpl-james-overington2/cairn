@@ -185,3 +185,41 @@ def test_overload_resolved_by_qualified(tmp_path):
     again = symbols.resolve("src/v.hpp::at", cwd=str(r), qual=const["qualified"])
     assert again["line_start"] == 7 and again["body_hash"] == const["body_hash"]
     assert symbols.resolve("src/v.hpp::at", cwd=str(r), qual="V.at(long)") is None
+
+
+# Verifies: a fact's MACRO=value dependency is judged in the outermost
+# checkout: a project's own config header shadows the library's of the same
+# name, an opt.h-style guarded default only counts when nothing overrides it,
+# and conflicting hard definitions are reported as ambiguous.
+def test_check_deps_shadowing_and_defaults(tmp_path):
+    root = tmp_path / "app"
+    (root / "include").mkdir(parents=True)
+    (root / "lib" / "include").mkdir(parents=True)
+    (root / "lib" / "lwip").mkdir(parents=True)
+    (root / "lib" / "lwip" / "opt.h").write_text(
+        "#if !defined REMOVE_CB || defined __DOXYGEN__\n#define REMOVE_CB 0\n#endif\n"
+        "#ifndef CORE_LOCK_INPUT\n#define CORE_LOCK_INPUT 0\n#endif\n")
+    (root / "lib" / "include" / "lwipopts.h").write_text("#define REMOVE_CB 1\n#define PRIO (LOWPRIO + 2)\n")
+    (root / "include" / "lwipopts.h").write_text("#define PRIO 3\n")
+    (root / "include" / "board.h").write_text("#define TWICE 1\n")
+    (root / "lib" / "include" / "board_extra_conf.h").write_text("#define TWICE 2\n")
+    (root / "lib" / "src.c").write_text("int x;\n")
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    symbols._config_defs.cache_clear(); symbols.repo_root.cache_clear()
+    got = {d.split("=")[0]: (st, det) for d, st, det in symbols.check_deps(
+        ["REMOVE_CB=1", "CORE_LOCK_INPUT=0", "PRIO=LOWPRIO+2", "TWICE=1", "MISSING=1"], str(root / "lib" / "src.c"))}
+    assert got["REMOVE_CB"][0] == "DIFFERS" and "only a default" in got["REMOVE_CB"][1]   # library header shadowed
+    assert got["CORE_LOCK_INPUT"][0] == "default"
+    assert got["PRIO"][0] == "DIFFERS" and "include/lwipopts.h = 3" in got["PRIO"][1]
+    assert got["TWICE"][0] == "AMBIGUOUS"
+    assert got["MISSING"][0] == "unresolved"
+
+
+# Verifies: the [cm] parser carries a fact's dependencies through.
+def test_parser_dep_field():
+    import sys
+    sys.path.insert(0, str(Path(__file__).parents[1]))
+    from hooks.parser import parse_memory_block
+    text = ("x\n\n[cm]: # '" + json.dumps({"e": [{"t": "fact", "to": "x", "c": "y", "sym": ["a.c::f"], "sk": "sync",
+            "dep": ["LWIP_TCPIP_CORE_LOCKING_INPUT=0"]}], "ok": True, "ctx": "s", "kw": ["k"]}) + "'")
+    assert parse_memory_block(text).entries[0]["deps"] == ["LWIP_TCPIP_CORE_LOCKING_INPUT=0"]

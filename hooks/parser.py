@@ -268,6 +268,9 @@ def _parse_linkdef(text: str) -> Optional[ParseResult]:
                 ev = _g(e, "ev", "evidence")
                 if ev:
                     entry["evidence"] = str(ev)
+                dep = _g(e, "dep", "depends")
+                if dep:
+                    entry["deps"] = [str(x) for x in dep] if isinstance(dep, list) else [str(dep)]
             depth = _g(e, "d", "depth")
             if depth is not None:
                 try:

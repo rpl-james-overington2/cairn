@@ -646,7 +646,8 @@ def insert_memories(entries: list[dict[str, str]], session_id: Optional[str] = N
                 if sym_row:
                     n_links = symbols.link_memory(
                         conn, sym_row[0], entry["symbols"], entry.get("fact_kind"), entry.get("evidence"),
-                        cwd=os.getcwd(), read_spans=readlog.spans(session_id=session_id))
+                        cwd=os.getcwd(), read_spans=readlog.spans(session_id=session_id),
+                        deps=entry.get("deps"))
                     log(f"Symbol links: {n_links}/{len(entry['symbols'])} for {mem_type} {sym_row[0]}")
             except Exception as e:
                 log(f"Symbol link failed for {topic}: {e}")

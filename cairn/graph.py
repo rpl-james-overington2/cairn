@@ -453,6 +453,11 @@ def knowledge(symbol, repo_root=None):
                 tag = f"[{d['fact_kind']}] " if d["fact_kind"] else ""
                 stale = "" if d["status"] == "current" else (
                     "  (CHANGED since: body differs, re-check)" if d["status"] == "changed" else "  (unchecked)")
+                if d.get("deps") and file_paths:
+                    checks = _sym.check_deps(d["deps"], file_paths[0])
+                    bad = [c for c in checks if c[1] in ("DIFFERS", "unresolved")]
+                    stale += ("  (CONFIG " + "; ".join(f"{c[0]} {c[1]}: {c[2]}" for c in bad) + ")") if bad \
+                        else "  (config holds: " + ", ".join(c[0] for c in checks) + ")"
                 arch = "  (archived)" if d["archived"] else ""
                 lines.append(f"  [{d['memory_id']}] {tag}{d['type']}/{d['topic']} "
                              f"({str(d['created_at'])[:10]}, {d['evidence']}){stale}{arch}: "
