@@ -45,7 +45,8 @@ labels (`{"best":[42],"worst":[17]}` — the primary ask) · `rg` relevance_grad
 
 **Entry keys** — `t` type · `to` topic · `c` content · `kw` keywords (overrides
 block-level) · `d` depth · `f` facts (list of `key=value` strings, stored in a
-dedicated FTS5-indexed column, NOT embedded)
+dedicated FTS5-indexed column, NOT embedded) · `sym` symbol refs · `sk` symbol
+fact kind · `ev` evidence · `dep` configuration dependencies (see Symbol links)
 
 **Types** — `decision` (choice, alternatives, rationale) · `preference` (what
 and why) · `fact` (versions, paths, configs) · `correction` (what went wrong,
@@ -116,6 +117,30 @@ You MUST store a memory when:
   values in `f`. Each fact must be self-qualifying: `"vivado:/mnt/ssd/..."` not
   a bare path. Use `f` on `fact`, `skill`, `decision`, `project` — not on
   `correction` or `preference`.
+- **Symbol links (`sym`, `sk`, `ev`, `dep`).** When an entry is about the
+  behaviour of specific code, name the code in `sym` so the memory is keyed to
+  it rather than found by name: `cairn-graph --knowledge SYMBOL` then lists it
+  under that symbol and marks it CHANGED when the body no longer matches.
+  Refs: `repo:path::name`, `path::name` (relative to the current repo) or
+  `path:LINE`; a file inside a submodule keys to the submodule repo
+  (`lib-chibios-common:lwip/src/api/tcpip.c::tcpip_input` keys to `lwip`).
+  `sk` makes it a typed fact, one of `exec` (thread or context it runs in, lock
+  held), `ownership` (who frees or keeps a buffer), `sync` (blocking or queued,
+  ordering), `lifetime` (pointers into containers, validity after a call),
+  `contract` (preconditions, return conventions) or `name` (the name misleads:
+  say what it really does). Typed facts are the reusable part of a review:
+  write one when a finding turned on such a property. `ev` is `read`, `ran`,
+  `named` or `inferred`; leave it out and the read log decides between `read`
+  and `named`. `dep` lists the configuration the fact depends on as
+  `MACRO=value` strings (`"dep":["LWIP_TCPIP_CORE_LOCKING_INPUT=0"]`);
+  `--knowledge` then checks them in the checkout being asked about, so a fact
+  true only under one configuration is not trusted under another. Give every
+  execution-model, ownership or sync fact its `dep` when a macro decides it.
+  Example: `{"t":"fact","to":"tcpip_input only queues","c":"lwIP tcpip_input
+  posts the pbuf to the tcpip mailbox and returns; processing happens later on
+  the tcpip thread unless
+  LWIP_TCPIP_CORE_LOCKING_INPUT","sym":["lib-chibios-common:lwip/src/api/tcpip.c::tcpip_input"],"sk":"sync","ev":"read"}`.
+  Never put `sym` on an entry that only uses a name as an example.
 - **Size the block to durable value, never to reply length**, and never let it
   dwarf the visible response. Roughly 150 chars for a routine entry, 300 for a
   decision; one entry per turn unless several genuinely novel facts emerged.

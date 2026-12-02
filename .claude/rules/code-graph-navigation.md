@@ -19,7 +19,8 @@ cairn-graph --location SYMBOL         # where SYMBOL is defined (file:line)
 cairn-graph --callers SYMBOL          # functions that call SYMBOL
 cairn-graph --callees SYMBOL          # functions SYMBOL calls
 cairn-graph --impact SYMBOL           # one-line blast radius (callers:N tests:M files:F)
-cairn-graph --context-pack SYMBOL     # body + callers + tests + related memories
+cairn-graph --context-pack SYMBOL     # body + callers + tests + related memories (none under CAIRN_ISOLATED=1)
+cairn-graph --knowledge SYMBOL        # typed facts and memories keyed to SYMBOL (CHANGED if its body moved), then name mentions
 cairn-graph --tests SYMBOL            # tests that cover SYMBOL
 cairn-graph --file-context FILE       # all symbols, signatures, fan-in/out, risk tail for FILE
 cairn-graph --summary                 # repo-level module/flow/hub summary
@@ -34,6 +35,10 @@ cairn-graph --orientation             # same as --summary, alias
 - Before each Read/Edit, a `CAIRN GRAPH for <file>` block appears with structural context.
 - If neither appears, run `cairn-graph --summary` to check availability.
 - When you grep for a code symbol and a graph is present, a one-time reminder will fire.
+
+## C and C++ graphs
+
+`cairn.cfix` repairs code-review-graph's C/C++ nodes before every query: parameter types recorded as classes are removed, typedefs become `Type`, functions defined through macros (`THD_FUNCTION`, `CH_IRQ_HANDLER`) take their real name, and file-scope variables (`Variable`) and header prototypes are added. A `Variable` lookup now works for globals such as `ETHD1_logical_interfaces`.
 
 ## Graph coverage
 
