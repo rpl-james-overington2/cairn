@@ -332,7 +332,8 @@ def _union_keywords(existing_csv: Optional[str], new_csv: Optional[str]) -> Opti
 # input. Both ingest defects came from transplanting an invariant into a domain
 # that violated it, which care at review time would not have caught.
 INPUT_DOMAIN_INVARIANT = (
-    "Assumes cosine 0.85 dedup is sufficient to stop duplicate accumulation. "
+    f"Assumes cosine {DEDUP_THRESHOLD} dedup (DEDUP_THRESHOLD) is sufficient to "
+    "stop duplicate accumulation. "
     "Anything below that threshold always inserts, so a corpus of many "
     "near-but-not-quite duplicates grows without bound and is never "
     "consolidated by this path."
