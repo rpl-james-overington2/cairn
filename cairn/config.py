@@ -532,6 +532,13 @@ REVIEW_WRITEBACK_VERSION = f"{REVIEW_WRITEBACK_PREFIX}-v1"
 # it so an extractor-pipeline change is retractable per version.
 INGEST_PIPELINE_VERSION = "ingest-v1"
 
+# Transcript ingest (cairn/ingest_transcript.py) distils each ~60K-char chunk
+# with one headless Haiku call. Such a chunk took about 2 min with 4 ingests in
+# parallel, so the old 120 s cut-off sat at the edge; a reply cut off there, or
+# one that is not valid JSON, is retried instead of the chunk being dropped.
+TRANSCRIPT_DISTILL_TIMEOUT_S = 180
+TRANSCRIPT_DISTILL_RETRIES = 1
+
 # === Write-side A/B (live, per-prompt) ===
 # When enabled, each user prompt is randomly assigned arm A (control = current live
 # rules) or arm B (control + ONE speculative variable injected this turn). The Stop
