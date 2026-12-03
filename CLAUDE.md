@@ -41,6 +41,26 @@ Ingest a git repository into Cairn as portable knowledge entries:
 
 24 extractors: docs, deps, tree, config, schemas, entrypoints, HTTP routes, CLI args, exports, comments, TODOs, env vars, protobuf, CMake flags, event interfaces, DB tables, C/C++ headers, ROS2 interfaces, CAN DBC, Yocto/BitBake, device tree, Docker/CI, tree-sitter AST (Python, JS, TS, TSX, Go, Rust, C, C++), dependency graph. Graph edges queryable via `.venv/bin/python ./cairn/query.py --deps <project>`.
 
+## Session backfill
+
+`cairn-backfill-sessions` (`cairn/backfill_sessions.py`) distils past Claude Code transcripts (`~/.claude/projects/<dir>/<session>.jsonl`) into memories, for sessions that ran before Cairn was installed or while it was off. Live sessions are already captured by the Stop hook, so any session already in the `sessions` table (or stored by a `backfill-<id>` loader) is skipped, as are headless `claude -p` runs (`entrypoint` `sdk-cli`) and sessions with too little conversation.
+
+- Cleaning reuses `session_extract.load_turns(..., skip_compact_summary=True)`: no tool output, injected context, memory blocks, subagent or harness records.
+- A session is distilled in one call, or in turn-aligned slices of `SESSION_BACKFILL_MAX_CHARS` that repeat the last `SESSION_BACKFILL_OVERLAP_TURNS` turns, so a correction stays with the mistake it corrects. Calls go through `analyser.call_llm` (read-only, no injection), model `SESSION_BACKFILL_MODEL` or `CAIRN_BACKFILL_MODEL`.
+- Rows keep the session's real id, its project (from its `cwd`, as live sessions resolve it) and its timestamps.
+- **Writes are add-only.** The Stop hook's path assumes its writer is newer than the corpus and updates, supersedes or archives a matching memory; a backfilled session is older, so this path never changes an existing row. An entry is dropped when a same type+topic memory is at or above `DISTINCT_VARIANT_SIM_THRESHOLD`, when its nearest neighbour is at or above `DEDUP_THRESHOLD`, when it repeats an entry from the same session, or when it carries something that looks like a credential.
+- Every row carries `source_ref = SESSION_BACKFILL_VERSION`; `--retract [--session ID]` archives them, after which those sessions can be backfilled again.
+
+| Want | Run |
+|---|---|
+| See what would be distilled (no model calls) | `cairn-backfill-sessions --list` |
+| Check output quality, store nothing | `cairn-backfill-sessions --dry-run --limit 2` |
+| Backfill every unknown session | `cairn-backfill-sessions` |
+| Re-run one session Cairn already knows | `cairn-backfill-sessions PATH.jsonl --force` |
+| Undo a backfill | `cairn-backfill-sessions --retract` |
+
+`cairn/ingest_transcript.py` remains for single text or Markdown transcripts.
+
 ## Subagent & review memory capture
 
 Two complementary paths capture knowledge that would otherwise be lost.

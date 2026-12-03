@@ -32,7 +32,7 @@ SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b.*?</system-reminder>", re.D
 LOCAL_COMMAND_RE = re.compile(r"<local-command-(?:stdout|stderr|caveat)\b.*?</local-command-[^>]+>", re.DOTALL)
 COMMAND_TAG_RE = re.compile(r"<command-(?:name|message|args)\b.*?</command-[^>]+>", re.DOTALL)
 THINKING_RE = re.compile(r"<thinking\b.*?</thinking>", re.DOTALL)
-MEMORY_BLOCK_RE = re.compile(r"\[cm\]:\s*#\s*'.*?'", re.DOTALL)
+MEMORY_BLOCK_RE = re.compile(r"\[(?:cm|cairn-note)\]:\s*#\s*'.*?'", re.DOTALL)
 
 # Heuristic markers for user correction / redirect turns.
 CORRECTION_MARKERS = (
@@ -125,9 +125,14 @@ def _looks_like_correction(text: str) -> bool:
     return any(low.startswith(m) for m in CORRECTION_MARKERS)
 
 
-def load_turns(path: str) -> list[dict]:
+def load_turns(path: str, skip_compact_summary: bool = False) -> list[dict]:
     """Load JSONL into a turn list. Each turn:
         {idx, role, text, has_tools, tool_summary, timestamp}
+
+    Subagent (isSidechain) and harness (isMeta) records are not the
+    conversation and are always skipped. skip_compact_summary also drops the
+    summary Claude Code writes at the start of a continued session, which
+    restates the parent session rather than adding to it.
     """
     turns = []
     idx = 0
@@ -139,6 +144,12 @@ def load_turns(path: str) -> list[dict]:
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("isSidechain") or entry.get("isMeta"):
+                continue
+            if skip_compact_summary and entry.get("isCompactSummary"):
                 continue
             etype = entry.get("type", "")
             if etype not in ("user", "human", "assistant"):

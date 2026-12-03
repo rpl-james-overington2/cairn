@@ -532,6 +532,22 @@ REVIEW_WRITEBACK_VERSION = f"{REVIEW_WRITEBACK_PREFIX}-v1"
 # it so an extractor-pipeline change is retractable per version.
 INGEST_PIPELINE_VERSION = "ingest-v1"
 
+# Session backfill (cairn/backfill_sessions.py) distils past Claude Code
+# transcripts into memories. Every row it writes carries this source_ref, so a
+# run is attributable and `cairn-backfill-sessions --retract` archives it in
+# bulk. Bump the version when the prompt or the cleaning changes.
+SESSION_BACKFILL_VERSION = "session-backfill-v1"
+# Largest transcript slice sent in one distil call. Longer sessions are split
+# on turn boundaries, and each slice repeats the last few turns of the one
+# before it so a correction is not separated from the mistake it corrects.
+SESSION_BACKFILL_MAX_CHARS = 60_000
+SESSION_BACKFILL_OVERLAP_TURNS = 4
+SESSION_BACKFILL_TIMEOUT_S = 600
+SESSION_BACKFILL_RETRIES = 1
+# Telling a correction from ordinary discussion needs a stronger model than
+# Haiku; a backfill runs once per session, so the cost is bounded.
+SESSION_BACKFILL_MODEL = "sonnet"
+
 # === Write-side A/B (live, per-prompt) ===
 # When enabled, each user prompt is randomly assigned arm A (control = current live
 # rules) or arm B (control + ONE speculative variable injected this turn). The Stop
