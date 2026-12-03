@@ -16,8 +16,8 @@ handles it.
 ## How it works
 
 The Stop hook parses the `[cm]` block from your response, stores entries with
-semantic embeddings, dedupes against existing memories at 0.85 cosine, and
-re-prompts you if you declared `complete: false` or `context: insufficient`.
+semantic embeddings, dedupes against existing memories at 0.95 cosine
+(`DEDUP_THRESHOLD` in `cairn/config.py`), and re-prompts you if you declared `complete: false` or `context: insufficient`.
 You do not call any tool to persist memories.
 
 ## Never surface the memory system to the user

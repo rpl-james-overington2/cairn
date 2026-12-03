@@ -18,7 +18,9 @@ from pathlib import Path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(SCRIPT_DIR))
 
-from cairn.ingest import DB_PATH, insert_memories
+from cairn.config import TRANSCRIPT_DISTILL_RETRIES, TRANSCRIPT_DISTILL_TIMEOUT_S
+from cairn.ingest import DB_PATH, TRANSCRIPT_SESSION_PREFIX, insert_memories
+from hooks.transcript_adapter import iter_normalized_entries
 
 MAX_CHUNK_CHARS = 60_000
 
@@ -56,65 +58,113 @@ Reply with ONLY the JSON array. No commentary, no markdown fences, no explanatio
 """
 
 
+# Cairn's own injected context. Distilling it would re-store memories Cairn
+# already holds, and [cm] blocks the Stop hook already captured, as new ones.
+_INJECTED_BLOCKS = (
+    re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL),
+    re.compile(r"<cairn_context\b.*?</cairn_context>", re.DOTALL),
+    re.compile(r"^\[cm\]: # '.*$", re.MULTILINE),
+    re.compile(r"^\[cairn-note\]: # '.*$", re.MULTILINE),
+)
+
+
 def read_transcript(file_path):
     """Read a transcript file and return plain text content."""
     path = Path(file_path)
-    suffix = path.suffix.lower()
-
-    raw = path.read_text(encoding="utf-8", errors="replace")
-
-    if suffix == ".jsonl":
-        return _parse_jsonl(raw)
+    if path.suffix.lower() == ".jsonl":
+        # The adapter yields Claude Code's record shape for both Claude Code
+        # and Copilot transcripts.
+        return _records_to_text(iter_normalized_entries(str(path)))
     # .txt, .md, or anything else — return as-is
-    return raw
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def _parse_jsonl(raw):
-    """Parse Claude Code JSONL transcript into readable conversation text."""
-    lines = []
+    """Parse JSONL transcript text into readable conversation text.
+
+    Accepts Claude Code records, which nest the turn under "message"
+    ({"type": "user", "message": {"role": ..., "content": ...}}), and the
+    legacy flat shape ({"role": ..., "content": ...}).
+    """
+    records = []
     for line in raw.strip().split("\n"):
         line = line.strip()
         if not line:
             continue
         try:
-            msg = json.loads(line)
+            record = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(record, dict):
+            records.append(record)
+    return _records_to_text(records)
 
-        role = msg.get("role", "")
-        content = msg.get("content", "")
 
-        if isinstance(content, list):
-            text_parts = []
-            for block in content:
-                if isinstance(block, dict):
-                    if block.get("type") == "text":
-                        text_parts.append(block.get("text", ""))
-                    elif block.get("type") == "tool_use":
-                        name = block.get("name", "tool")
-                        inp = block.get("input", {})
-                        inp_str = json.dumps(inp)[:200] if inp else ""
-                        text_parts.append(f"[tool: {name}({inp_str})]")
-                    elif block.get("type") == "tool_result":
-                        res = block.get("content", "")
-                        if isinstance(res, list):
-                            res = " ".join(
-                                b.get("text", "") for b in res
-                                if isinstance(b, dict) and b.get("type") == "text"
-                            )
-                        if len(str(res)) > 300:
-                            res = str(res)[:300] + "..."
-                        text_parts.append(f"[result: {res}]")
-                elif isinstance(block, str):
-                    text_parts.append(block)
-            content = "\n".join(text_parts)
-        elif not isinstance(content, str):
-            content = str(content)
+def _strip_injected(text):
+    for pattern in _INJECTED_BLOCKS:
+        text = pattern.sub("", text)
+    return text.strip()
 
-        if content.strip():
+
+def _content_text(content):
+    """Flatten a message's content (string or block list) to plain text."""
+    if isinstance(content, str):
+        return _strip_injected(content)
+    if not isinstance(content, list):
+        return _strip_injected(str(content))
+    text_parts = []
+    for block in content:
+        if isinstance(block, str):
+            text_parts.append(_strip_injected(block))
+            continue
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            text_parts.append(_strip_injected(block.get("text", "")))
+        elif block.get("type") == "tool_use":
+            name = block.get("name", "tool")
+            inp = block.get("input", {})
+            inp_str = json.dumps(inp)[:200] if inp else ""
+            text_parts.append(f"[tool: {name}({inp_str})]")
+        elif block.get("type") == "tool_result":
+            res = block.get("content", "")
+            if isinstance(res, list):
+                res = " ".join(
+                    b.get("text", "") for b in res
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
+            res = _strip_injected(str(res))
+            if len(res) > 300:
+                res = res[:300] + "..."
+            if res:
+                text_parts.append(f"[result: {res}]")
+    return "\n".join(part for part in text_parts if part)
+
+
+def _records_to_text(records):
+    lines = []
+    for record in records:
+        # Subagent turns and harness meta records are not the conversation.
+        if record.get("isSidechain") or record.get("isMeta"):
+            continue
+        message = record.get("message")
+        if isinstance(message, dict):
+            if record.get("type") not in ("user", "assistant"):
+                continue
+            role = message.get("role") or record.get("type")
+            content = message.get("content", "")
+        else:
+            role = record.get("role", "")
+            # A typed record without a message or role is Claude Code
+            # bookkeeping (queue-operation task notifications, system
+            # away_summary / compact_boundary), not a legacy flat turn.
+            if not role and record.get("type"):
+                continue
+            content = record.get("content", "")
+        text = _content_text(content)
+        if text:
             prefix = role.upper() if role else "UNKNOWN"
-            lines.append(f"{prefix}: {content.strip()}")
-
+            lines.append(f"{prefix}: {text}")
     return "\n\n".join(lines)
 
 
@@ -145,7 +195,32 @@ def chunk_text(text, max_chars=MAX_CHUNK_CHARS):
 
 
 def distill_chunk(text, chunk_label, project, source, verbose=False):
-    """Send a transcript chunk to Haiku for distillation."""
+    """Distill a transcript chunk, retrying a failed attempt.
+
+    A reply cut off at the timeout or returning malformed JSON is retried
+    TRANSCRIPT_DISTILL_RETRIES times rather than dropping the chunk. Items that
+    are not objects (the model sometimes echoes transcript text as bare
+    strings) are discarded so they never reach insert_memories.
+    """
+    entries = None
+    for attempt in range(1 + TRANSCRIPT_DISTILL_RETRIES):
+        if attempt:
+            print(f"  Chunk {chunk_label}: retry {attempt}/{TRANSCRIPT_DISTILL_RETRIES}",
+                  file=sys.stderr)
+        entries = _distill_chunk_once(text, chunk_label, project, source, verbose)
+        if entries is not None:
+            break
+    if entries is None:
+        return None
+    kept = [e for e in entries if isinstance(e, dict)]
+    if len(kept) != len(entries):
+        print(f"  Chunk {chunk_label}: dropped {len(entries) - len(kept)} non-object item(s)",
+              file=sys.stderr)
+    return kept
+
+
+def _distill_chunk_once(text, chunk_label, project, source, verbose=False):
+    """Send a transcript chunk to Haiku for distillation (one attempt)."""
     import subprocess
 
     prompt = DISTILL_PROMPT.format(
@@ -176,7 +251,7 @@ def distill_chunk(text, chunk_label, project, source, verbose=False):
 
         response_text = ""
         start = time.time()
-        timeout = 120
+        timeout = TRANSCRIPT_DISTILL_TIMEOUT_S
         while time.time() - start < timeout:
             if proc.stdout in select.select([proc.stdout], [], [], 0.5)[0]:
                 line = proc.stdout.readline().decode().strip()
@@ -249,11 +324,18 @@ def main():
         "filename": file_path.name,
     }
 
+    # Each transcript is an independent source: re-ingesting one replaces only
+    # the memories from that file (archive_scope="source"), and the
+    # ingest-transcript- prefix keeps repo re-ingests from archiving them.
+    session_id = f"{TRANSCRIPT_SESSION_PREFIX}{project}-{time.strftime('%Y%m%d-%H%M%S')}"
+
     if args.load_entries:
         data = json.loads(Path(args.load_entries).read_text())
         entries = data if isinstance(data, list) else data.get("entries", [])
         print(f"Loading {len(entries)} entries from {args.load_entries}", file=sys.stderr)
-        inserted = insert_memories(entries, project=project, source_ref=source_ref, dry_run=args.dry_run)
+        inserted = insert_memories(entries, project=project, source_ref=source_ref,
+                                   session_id=session_id, dry_run=args.dry_run,
+                                   archive_scope="source")
         if not args.dry_run and inserted:
             print(f"Inserted {len(inserted)} memories (IDs: {inserted[0]}–{inserted[-1]})", file=sys.stderr)
         return
@@ -289,10 +371,9 @@ def main():
     Path(save_path).write_text(json.dumps(save_data, indent=2))
     print(f"Entries saved to {save_path}", file=sys.stderr)
 
-    session_id = f"ingest-transcript-{project}-{time.strftime('%Y%m%d-%H%M%S')}"
     inserted = insert_memories(
         all_entries, project=project, source_ref=source_ref,
-        session_id=session_id, dry_run=args.dry_run,
+        session_id=session_id, dry_run=args.dry_run, archive_scope="source",
     )
 
     if not args.dry_run and inserted:

@@ -75,10 +75,17 @@ INPUT_DOMAIN_INVARIANT = (
     "distilling LLM's self-reported source_sections as the cache-invalidation "
     "key. A mislabelled section leaves stale memories un-archived indefinitely. "
     "Violated by any corpus with mutable membership (e.g. a wiki/Confluence "
-    "space) where documents disappear."
+    "space) where documents disappear. Full-mode archival assumes every "
+    "ingest-* session of a project is an earlier version of the same repo; "
+    "transcript ingests (ingest-transcript-*) break that, so they are excluded "
+    "by name and archived only per source path."
 )
 
 from cairn.config import INGEST_PIPELINE_VERSION
+
+# Session prefix of transcript ingests (cairn/ingest_transcript.py). They share
+# the repo-ingest "ingest-" prefix, so repo archival must exclude them by name.
+TRANSCRIPT_SESSION_PREFIX = "ingest-transcript-"
 
 
 def _extractor_versions_digest():
@@ -1726,13 +1733,29 @@ def _attribute_sections(declared, distilled_sections):
 
 
 def insert_memories(entries, project, source_ref, session_id=None, dry_run=False,
-                    changed_sections=None, distilled_sections=None):
+                    changed_sections=None, distilled_sections=None,
+                    archive_scope="project"):
     """Insert distilled memory entries into the Cairn database.
 
-    If changed_sections is set, only archive previous memories whose source_ref
-    contains overlapping sections (incremental mode). Otherwise archive all
-    previous ingestion memories (full mode).
+    archive_scope decides which earlier ingest memories this write supersedes:
+
+    - "project" (repo ingest): if changed_sections is set, only archive previous
+      memories whose source_ref contains overlapping sections (incremental
+      mode); otherwise archive all previous ingestion memories of the project
+      (full mode). Transcript ingests (session ingest-transcript-*) are never
+      archived by a repo run: they are independent sources, not an earlier
+      version of the repo.
+    - "source" (transcript ingest): archive only previous transcript-ingest
+      memories whose source_ref path is this source_ref's path, so re-ingesting
+      one transcript replaces its own memories and leaves other transcripts of
+      the same project alone.
+    - "none": archive nothing.
+
+    Entries that are not dicts are skipped.
     """
+    if archive_scope not in ("project", "source", "none"):
+        raise ValueError(f"archive_scope must be project, source or none, not {archive_scope!r}")
+    entries = [e for e in entries if isinstance(e, dict)]
     if session_id is None:
         session_id = f"ingest-{project}-{time.strftime('%Y%m%d-%H%M%S')}"
 
@@ -1783,10 +1806,38 @@ def insert_memories(entries, project, source_ref, session_id=None, dry_run=False
 
     # Archive previous ingestion memories
     archived_reason = f"re-ingested:{session_id}"
-    if changed_sections is not None:
+    if archive_scope == "none":
+        pass
+    elif archive_scope == "source":
+        source_path = source_ref.get("path")
+        prev_rows = conn.execute(
+            "SELECT id, source_ref FROM memories WHERE project = ? "
+            f"AND session_id LIKE '{TRANSCRIPT_SESSION_PREFIX}%' "
+            "AND session_id != ? AND (archived_reason IS NULL OR archived_reason = '')",
+            (project, session_id),
+        ).fetchall() if source_path else []
+        archive_ids = []
+        for mid, sref in prev_rows:
+            try:
+                prev_path = json.loads(sref).get("path")
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                continue
+            if prev_path == source_path:
+                archive_ids.append(mid)
+        if archive_ids:
+            placeholders = ",".join("?" * len(archive_ids))
+            conn.execute(
+                f"UPDATE memories SET archived_reason = ?, confidence = 0, "
+                f"updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+                [archived_reason] + archive_ids,
+            )
+            print(f"Archived {len(archive_ids)} previous memories from {source_path}",
+                  file=sys.stderr)
+    elif changed_sections is not None:
         # Incremental: only archive memories whose source_ref sections overlap
         prev_rows = conn.execute(
             "SELECT id, source_ref FROM memories WHERE project = ? AND session_id LIKE 'ingest-%' "
+            f"AND session_id NOT LIKE '{TRANSCRIPT_SESSION_PREFIX}%' "
             "AND session_id != ? AND (archived_reason IS NULL OR archived_reason = '')",
             (project, session_id),
         ).fetchall()
@@ -1814,6 +1865,7 @@ def insert_memories(entries, project, source_ref, session_id=None, dry_run=False
         # Full mode: archive everything
         prev_ingested = conn.execute(
             "SELECT id FROM memories WHERE project = ? AND session_id LIKE 'ingest-%' "
+            f"AND session_id NOT LIKE '{TRANSCRIPT_SESSION_PREFIX}%' "
             "AND session_id != ? AND (archived_reason IS NULL OR archived_reason = '')",
             (project, session_id),
         ).fetchall()
@@ -1821,6 +1873,7 @@ def insert_memories(entries, project, source_ref, session_id=None, dry_run=False
             conn.execute(
                 "UPDATE memories SET archived_reason = ?, confidence = 0, updated_at = CURRENT_TIMESTAMP "
                 "WHERE project = ? AND session_id LIKE 'ingest-%' AND session_id != ? "
+                f"AND session_id NOT LIKE '{TRANSCRIPT_SESSION_PREFIX}%' "
                 "AND (archived_reason IS NULL OR archived_reason = '')",
                 (archived_reason, project, session_id),
             )
